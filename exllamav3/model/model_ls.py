@@ -70,9 +70,15 @@ class Model_LSMixin(ABC):
         max_batch_size: int,
         cache_weakrefs: dict,
         autosplit_no_forward: bool,
+        initial_dummy_shape: tuple | None = None,
+        initial_dummy_dtype: torch.dtype | None = None,
+        close_stc: bool = True,
     ):
         current_device_i = 0
-        backup_shape, backup_dtype = self.default_load_shape_dtype(max_chunk_size)
+        if initial_dummy_shape is not None:
+            backup_shape, backup_dtype = initial_dummy_shape, initial_dummy_dtype
+        else:
+            backup_shape, backup_dtype = self.default_load_shape_dtype(max_chunk_size)
         dummy_state = None
         prev_load_device = None
         touched_devices = []
@@ -197,7 +203,11 @@ class Model_LSMixin(ABC):
                         free_mem()
                         current_device_i += 1
                         if current_device_i >= len(active_devices):
-                            raise RuntimeError("Insufficient VRAM in split for model and cache")
+                            module_name = module.get_name() if hasattr(module, "get_name") else module.__class__.__name__
+                            raise RuntimeError(
+                                f"Insufficient VRAM in split for model and cache at "
+                                f"idx={idx}/{len(modules)} module={module_name}"
+                            )
                         continue
 
                     # On to next module
@@ -213,7 +223,8 @@ class Model_LSMixin(ABC):
             for rs in recurrent_states:
                 rs.free()
 
-        config.stc.close()
+        if close_stc:
+            config.stc.close()
         self.active_devices = active_devices
 
         # Python will not run anything in an async function without at least one yield statement
@@ -225,8 +236,11 @@ class Model_LSMixin(ABC):
         self,
         x: torch.Tensor,
         params: dict,
+        fwd_modules: list | None = None,
     ):
-        for module, instance, idx in self.fwd_modules:
+        if fwd_modules is None:
+            fwd_modules = self.fwd_modules
+        for module, instance, idx in fwd_modules:
             params["layer_instance"] = instance
             pf = (idx, instance) == self.last_kv_module_idx_instance
             params["prefill"] = pf
@@ -242,8 +256,11 @@ class Model_LSMixin(ABC):
         self,
         x: torch.Tensor,
         params: dict,
+        fwd_modules: list | None = None,
     ):
-        for module, instance, idx in self.fwd_modules:
+        if fwd_modules is None:
+            fwd_modules = self.fwd_modules
+        for module, instance, idx in fwd_modules:
             params["layer_instance"] = instance
             if module.caps.get("logits_output") and (num := params.get("last_tokens_only")):
                 x = x[..., -num:, :].contiguous()
