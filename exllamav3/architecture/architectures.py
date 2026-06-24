@@ -23,6 +23,7 @@ from .lfm2_moe import Lfm2MoeModel
 from .llama import LlamaModel
 from .mimo import MiMoModel
 from .minimax_m2 import MiniMaxM2Model
+from .minimax_m3 import MiniMaxM3Model, MiniMaxM3TextModel
 from .ministral3 import Ministral3Model
 from .mistral import MistralModel
 from .mistral3 import Mistral3Model
@@ -78,6 +79,8 @@ ARCHITECTURES = {
         LlamaModel,
         MiMoModel,
         MiniMaxM2Model,
+        MiniMaxM3Model,
+        MiniMaxM3TextModel,
         Ministral3Model,
         MistralModel,
         Mistral3Model,

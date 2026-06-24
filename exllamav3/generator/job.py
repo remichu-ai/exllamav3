@@ -16,6 +16,7 @@ from ..util.tensor import SeqTensor
 from ..tokenizer import MMEmbedding
 from functools import lru_cache
 from ..util import profile_opt
+from .minimax_m3_env import apply_minimax_m3_env_params
 
 # Convert list of strings to UTF32 format to pass by reference to partial matching function
 @lru_cache(100)
@@ -1107,6 +1108,7 @@ class Job:
                     "indexed_embeddings": self.embeddings,
                     "inv_freq": self.alt_rope_freqs,
                 }
+                apply_minimax_m3_env_params(params)
                 if self.generator.draft_model:
                     params.update(self.generator.draft_model.draft_verifier_params)
                 if self.generator.mtp_draft:

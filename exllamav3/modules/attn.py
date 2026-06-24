@@ -12,6 +12,17 @@ from ..model.model_tp_alloc import TPAllocation
 from ..util import profile_opt
 from ..util.tensor import g_tensor_cache
 from .attention_fn import attn_dispatch
+from .minimax_m3_indexer import (
+    minimax_m3_index_prefill_torch,
+    minimax_m3_update_index_k_cache_torch,
+)
+from .minimax_m3_indexer_triton import (
+    has_triton as has_minimax_m3_indexer_triton,
+    minimax_m3_index_prefill_fused_triton,
+)
+from .minimax_m3_sparse_attn import (
+    minimax_m3_sparse_attention_prefill_triton,
+)
 
 """
                    
@@ -337,6 +348,25 @@ class Attention(Module):
         self.q_norm_tensor = None
         self.k_norm_tensor = None
 
+        # MiniMax-M3 sparse-attention index projections. These remain None for
+        # non-sparse layers; the architecture registers them via direct attribute
+        # assignment (see MiniMaxM3Model._register_index_tensors).
+        self.index_q_proj = None
+        self.index_k_proj = None
+        self.index_q_norm = None
+        self.index_k_norm = None
+        # Sparse block-selection parameters (populated by the architecture):
+        self.minimax_m3_sparse_block_size = 0
+        self.minimax_m3_sparse_topk_blocks = 0
+        self.minimax_m3_sparse_init_blocks = 0
+        self.minimax_m3_sparse_local_blocks = 0
+        # Per-cache down-projected key summary cache, lazily allocated on first use.
+        self.minimax_m3_index_k_caches = {}
+        # Fused raw index Q/K outputs, produced in project_qkv and consumed by
+        # project_minimax_m3_index_qk to avoid a second matmul launch.
+        self._mm3_idx_q_raw = None
+        self._mm3_idx_k_raw = None
+
         self.has_split_cache = False
 
         # TP-aware span_heads norm support
@@ -547,6 +577,15 @@ class Attention(Module):
         k = k.view(bsz, q_len, self.num_kv_heads, self.head_dim)
         v = v.view(bsz, q_len, self.num_kv_heads, self.head_dim)
 
+        # Fuse the raw MiniMax-M3 index Q/K matmuls into the QKV projection when
+        # the indexer will run this step, saving two separate matmul launches.
+        if self.has_minimax_m3_indexer() and self.should_run_minimax_m3_indexer(params, q_len):
+            self._mm3_idx_q_raw = self.index_q_proj.forward(x, params)
+            self._mm3_idx_k_raw = self.index_k_proj.forward(x, params)
+        else:
+            self._mm3_idx_q_raw = None
+            self._mm3_idx_k_raw = None
+
         if self.v_norm is not None:
             v = self.v_norm.forward(v, params, out_dtype = torch.half)
 
@@ -557,6 +596,249 @@ class Attention(Module):
         # o = o.reshape(bsz, seqlen, self.num_q_heads * self.head_dim)
         x = self.o_proj.forward(o, params)
         return x
+
+
+    # ------------------------------------------------------------------ #
+    # MiniMax-M3 sparse ("lightning") attention support                  #
+    # ------------------------------------------------------------------ #
+    # Sparse layers carry an extra lightweight indexer: a down-projected
+    # key summary (index_k) cached per block, scored against a down-projected
+    # query (index_q) to pick the top-k KV blocks each query attends to. The
+    # selected blocks are then gathered and attended over exactly, instead of
+    # full dense attention. This is the ``hybrid`` runtime mode: sparse at
+    # prefill, dense at decode.
+
+    def has_minimax_m3_indexer(self) -> bool:
+        """True if this layer has MiniMax-M3 sparse index projections."""
+        return (
+            self.index_q_proj is not None and
+            self.index_k_proj is not None and
+            self.index_q_norm is not None and
+            self.index_k_norm is not None
+        )
+
+
+    def minimax_m3_sparse_attention_mode(self, params: dict) -> str | None:
+        """Resolve the sparse-attention mode for this forward.
+
+        Only ``hybrid`` (sparse prefill + dense decode) is supported in this
+        build. Returns None for dense / disabled. ``minimax_m3_dense_attn`` in
+        params always wins and disables sparse attention.
+        """
+        if params.get("minimax_m3_dense_attn", False):
+            return None
+        mode = params.get("minimax_m3_sparse_attention")
+        if isinstance(mode, str):
+            mode = mode.strip().lower()
+            if mode in ("", "dense", "off", "false", "none", "default", "unset"):
+                return None
+            if mode in ("hybrid", "prefill", "prefill_triton", "triton_prefill_dense_decode",
+                        "triton", "auto", "true"):
+                return "hybrid"
+            raise ValueError(
+                f"Unknown minimax_m3_sparse_attention mode: {mode!r}. "
+                f"Supported: hybrid (or dense/off to disable)."
+            )
+        if mode is True:
+            return "hybrid"
+        return None
+
+
+    def should_run_minimax_m3_indexer(
+        self,
+        params: dict,
+        seqlen: int | None = None,
+    ) -> bool:
+        """True if the block indexer should run this step (prefill only)."""
+        if not self.has_minimax_m3_indexer():
+            return False
+        if self.minimax_m3_sparse_attention_mode(params) is None:
+            return False
+        # Hybrid mode runs the indexer only at prefill (seqlen > 1). At decode
+        # (seqlen == 1) the gathered top-k from the preceding prefill is reused
+        # implicitly via dense attention.
+        return seqlen is None or seqlen > 1
+
+
+    def should_run_minimax_m3_sparse_attention_triton(
+        self,
+        params: dict,
+        seqlen: int | None = None,
+        cache_seqlens: torch.Tensor | None = None,
+    ) -> bool:
+        """True if the sparse Triton prefill kernel should run this step."""
+        return (
+            self.should_run_minimax_m3_indexer(params, seqlen) and
+            self.minimax_m3_sparse_attention_mode(params) == "hybrid" and
+            (seqlen is None or seqlen > 1)
+        )
+
+
+    def project_minimax_m3_index_qk(
+        self,
+        x: torch.Tensor,
+        params: dict,
+        position: int,
+        positions: torch.Tensor | None,
+        position_ids: torch.Tensor | None,
+        inv_freq: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Project and normalize the index query/key, then apply RoPE.
+
+        Returns ``(index_q, index_k)`` in float32. When ``project_qkv`` already
+        fused the raw matmuls into ``_mm3_idx_*_raw`` (the common prefill case),
+        those cached results are consumed here instead of re-launching matmuls.
+        """
+        bsz, q_len, _ = x.shape
+        index_dim = self.index_k_proj.out_features_unpadded
+        num_index_heads = self.index_q_proj.out_features_unpadded // index_dim
+
+        if self._mm3_idx_q_raw is not None:
+            index_q = self._mm3_idx_q_raw.view(bsz, q_len, num_index_heads, index_dim)
+            index_k = self._mm3_idx_k_raw.view(bsz, q_len, index_dim)
+            self._mm3_idx_q_raw = None
+            self._mm3_idx_k_raw = None
+        else:
+            index_q = self.index_q_proj.forward(x, params).view(bsz, q_len, num_index_heads, index_dim)
+            index_k = self.index_k_proj.forward(x, params).view(bsz, q_len, index_dim)
+
+        index_q = self.index_q_norm.forward(index_q, params, out_dtype = torch.half)
+        index_k = self.index_k_norm.forward(index_k, params, out_dtype = torch.half)
+
+        # Apply the same RoPE as the main attention, non-causal over index heads.
+        if self.rope:
+            index_q, index_k_heads = self.rope.apply(
+                index_q,
+                index_k.unsqueeze(2),
+                position,
+                positions,
+                position_ids,
+                False,
+                None,
+                None,
+                self.norm_eps,
+                self.norm_constant_bias,
+                inv_freq,
+                self.post_rope_norm,
+            )
+            index_k = index_k_heads.squeeze(2)
+
+        return index_q.float(), index_k.float()
+
+
+    def get_minimax_m3_index_k_cache(self, cache, index_dim: int) -> torch.Tensor:
+        """Get ( lazily allocating ) the per-cache down-projected key summary.
+
+        Layout: ``(num_pages, PAGE_SIZE, index_dim)`` float32, mirroring the paged
+        KV cache so block indices line up with ``block_table``.
+        """
+        cache_key = id(cache)
+        index_cache = self.minimax_m3_index_k_caches.get(cache_key)
+        if index_cache is None:
+            max_num_tokens = cache.max_num_tokens
+            index_cache = torch.zeros(
+                (max_num_tokens // PAGE_SIZE, PAGE_SIZE, index_dim),
+                dtype = torch.float,
+                device = self.device,
+            )
+            self.minimax_m3_index_k_caches[cache_key] = index_cache
+        return index_cache
+
+
+    def run_minimax_m3_indexer(
+        self,
+        x: torch.Tensor,
+        params: dict,
+        cache,
+        block_table: torch.Tensor,
+        cache_seqlens: torch.Tensor,
+        position: int,
+        positions: torch.Tensor | None,
+        position_ids: torch.Tensor | None,
+        inv_freq: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Run the prefill block indexer and store the selected top-k block ids.
+
+        Stores the result in ``params["minimax_m3_topk"][self.layer_idx]`` for
+        the sparse attention kernel to consume. Only the prefill path is
+        implemented (decode is dense in hybrid mode).
+        """
+        bsz, q_len, _ = x.shape
+
+        index_q, index_k = self.project_minimax_m3_index_qk(
+            x, params, position, positions, position_ids, inv_freq,
+        )
+
+        index_k_cache = self.get_minimax_m3_index_k_cache(cache, index_k.shape[-1])
+        minimax_m3_update_index_k_cache_torch(index_k_cache, index_k, block_table, cache_seqlens)
+
+        flat_index_q = index_q.reshape(bsz * q_len, index_q.shape[2], index_q.shape[3])
+        seq_lens = cache_seqlens + q_len
+        max_seq_len = block_table.shape[1] * PAGE_SIZE
+
+        # cu_seqlens for the (single) batched sequence, cached per shape.
+        metadata_cache = params.setdefault("_minimax_m3_indexer_metadata", {})
+        cu_device_key = (x.device.type, x.device.index, bsz, q_len)
+        cu_seqlens_q = metadata_cache.get(("cu_seqlens_q", cu_device_key))
+        if cu_seqlens_q is None:
+            cu_seqlens_q = torch.arange(
+                0, (bsz + 1) * q_len, q_len,
+                dtype = torch.int32, device = x.device,
+            )
+            metadata_cache[("cu_seqlens_q", cu_device_key)] = cu_seqlens_q
+
+        # Fused Triton score+topk is the default when available; it handles the
+        # float32 index key cache without the shared-memory pressure of the
+        # unfused path. Fall back to the torch reference otherwise.
+        if has_minimax_m3_indexer_triton:
+            triton_device = flat_index_q.device
+            triton_device_key = (triton_device.type, triton_device.index)
+            triton_metadata = metadata_cache.setdefault(("triton", triton_device_key), {})
+            triton_block_table = triton_metadata.get("block_table")
+            if triton_block_table is None:
+                triton_block_table = block_table.to(triton_device, non_blocking = True)
+                triton_metadata["block_table"] = triton_block_table
+            triton_seq_lens = triton_metadata.get("seq_lens")
+            if triton_seq_lens is None:
+                triton_seq_lens = seq_lens.to(triton_device, non_blocking = True)
+                triton_metadata["seq_lens"] = triton_seq_lens
+            triton_cache_seqlens = triton_metadata.get("cache_seqlens")
+            if triton_cache_seqlens is None:
+                triton_cache_seqlens = cache_seqlens.to(triton_device, non_blocking = True)
+                triton_metadata["cache_seqlens"] = triton_cache_seqlens
+            with torch.cuda.device(triton_device):
+                topk = minimax_m3_index_prefill_fused_triton(
+                    flat_index_q,
+                    index_k_cache,
+                    triton_block_table,
+                    cu_seqlens_q,
+                    triton_seq_lens,
+                    triton_cache_seqlens,
+                    q_len,
+                    max_seq_len,
+                    topk = self.minimax_m3_sparse_topk_blocks,
+                    init_blocks = self.minimax_m3_sparse_init_blocks,
+                    local_blocks = self.minimax_m3_sparse_local_blocks,
+                    sparse_block_size = self.minimax_m3_sparse_block_size,
+                )
+        else:
+            topk = minimax_m3_index_prefill_torch(
+                flat_index_q,
+                index_k_cache,
+                block_table,
+                cu_seqlens_q,
+                seq_lens,
+                cache_seqlens,
+                q_len,
+                max_seq_len,
+                topk = self.minimax_m3_sparse_topk_blocks,
+                init_blocks = self.minimax_m3_sparse_init_blocks,
+                local_blocks = self.minimax_m3_sparse_local_blocks,
+                sparse_block_size = self.minimax_m3_sparse_block_size,
+            )
+
+        params.setdefault("minimax_m3_topk", {})[self.layer_idx] = topk
+        return topk
 
 
     def apply_qk_norms_tp(
@@ -736,21 +1018,57 @@ class Attention(Module):
         if self.has_split_cache:
             cache = self.tp_cache_lookup[cache]
 
-        o = attn_dispatch(
-            q = q,
-            k = k,
-            v = v,
-            cache = cache,
-            cache_idx = self.layer_idx,
-            cache_instance = params.get("layer_instance"),
-            block_table = block_table,
-            cache_seqlens = cache_seqlens,
-            causal = causal,
-            sm_scale = self.sm_scale,
-            window_size = self.sliding_window,
-            softcap = self.logit_softcapping,
-            non_causal_spans = non_causal_spans,
-        )
+        # MiniMax-M3 hybrid sparse attention: on sparse layers at prefill
+        # (seqlen > 1), run the block indexer to select which KV blocks each
+        # query attends to, then gather only those blocks instead of full dense
+        # attention. Decode (seqlen == 1) always uses dense attention.
+        if self.should_run_minimax_m3_indexer(params, seqlen):
+            self.run_minimax_m3_indexer(
+                x,
+                params,
+                cache,
+                block_table,
+                cache_seqlens,
+                position,
+                positions,
+                position_ids,
+                inv_freq,
+            )
+
+        if self.should_run_minimax_m3_sparse_attention_triton(params, seqlen, cache_seqlens):
+            topk = params["minimax_m3_topk"][self.layer_idx]
+            o = minimax_m3_sparse_attention_prefill_triton(
+                q = q,
+                k = k,
+                v = v,
+                cache = cache,
+                cache_idx = self.layer_idx,
+                cache_instance = params.get("layer_instance"),
+                block_table = block_table,
+                cache_seqlens = cache_seqlens,
+                topk = topk,
+                sparse_block_size = self.minimax_m3_sparse_block_size,
+                causal = causal,
+                sm_scale = self.sm_scale,
+                block_n = params.get("minimax_m3_sparse_prefill_block_n"),
+                block_dv = params.get("minimax_m3_sparse_prefill_block_dv"),
+            )
+        else:
+            o = attn_dispatch(
+                q = q,
+                k = k,
+                v = v,
+                cache = cache,
+                cache_idx = self.layer_idx,
+                cache_instance = params.get("layer_instance"),
+                block_table = block_table,
+                cache_seqlens = cache_seqlens,
+                causal = causal,
+                sm_scale = self.sm_scale,
+                window_size = self.sliding_window,
+                softcap = self.logit_softcapping,
+                non_causal_spans = non_causal_spans,
+            )
 
         if self.headwise_gate: ext.mul_sigmoid_broadcast_(o, g)
         o = o.view((bsz, seqlen, self.num_q_heads * self.head_dim))
