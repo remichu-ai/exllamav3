@@ -75,6 +75,7 @@ class TPBackendNCCL:
         )
 
 
+
     def mp_warmup_nccl(self, device):
         """
         NCCL does lazy initialization which causes the first reduction operation to take an exceedingly long time
@@ -102,19 +103,26 @@ class TPBackendNCCL:
 
 
     def broadcast(self, tensor: torch.Tensor, src_device: int):
-        self.fallback.broadcast(tensor, src_device)
-        # src_rank = self.active_devices.index(src_device)
-        # dist.broadcast(tensor, src = src_rank)
+        # CUDA tensors use NCCL broadcast directly on the active process group; non-CUDA
+        # tensors fall back to the native shared-memory path.
+        if tensor.is_cuda:
+            src_rank = self.active_devices.index(src_device)
+            dist.broadcast(tensor, src = src_rank)
+        else:
+            self.fallback.broadcast(tensor, src_device)
 
 
-    def all_reduce(self, tensor: torch.Tensor, contribution: bool = True):
+    def all_reduce(self, tensor: torch.Tensor, contribution: bool = True, tag: str | None = None, group = None):
+        # `tag` is an optional descriptive label for the collective (reserved for telemetry /
+        # profiling hooks); it is accepted but not used here. `group` selects an NCCL sub-group;
+        # None means the default process group (the single-TP case).
         if tensor.dtype == torch.float32:
             temp = tensor.to(torch.bfloat16)
-            dist.all_reduce(temp, async_op = False)
+            dist.all_reduce(temp, async_op = False, group = group)
             temp = temp.to(torch.float32)
             tensor.copy_(temp)
         else:
-            dist.all_reduce(tensor, async_op = False)
+            dist.all_reduce(tensor, async_op = False, group = group)
 
 
     def gather(
@@ -383,7 +391,9 @@ class TPBackendNative:
             )
 
 
-    def all_reduce(self, tensor: torch.Tensor, contribution: bool = True):
+    def all_reduce(self, tensor: torch.Tensor, contribution: bool = True, tag: str | None = None, group = None):
+        # Native shared-memory reduction always spans the full active device set; per-pair NCCL
+        # sub-groups are not supported here. group is accepted for API parity and ignored.
         # if tensor.numel() * 2 < MAX_CPU_REDUCE:
         ext.pg_all_reduce_cpu(
             self.ptr_g,

@@ -607,7 +607,7 @@ class GatedDeltaNet(Module):
         if self.num_k_heads == 0:
             x = torch.zeros_like(x, dtype = self.out_dtype)
             if self.tp_reduce:
-                params["backend"].all_reduce(x, False)
+                params["backend"].all_reduce(x, False, tag = "gated_delta_zero")
             return to2(x, out_dtype, self.out_dtype)
 
         bsz, seqlen, _ = x.shape
@@ -736,7 +736,7 @@ class GatedDeltaNet(Module):
 
         # TP reduction
         if self.tp_reduce:
-            params["backend"].all_reduce(x)
+            params["backend"].all_reduce(x, tag = "gated_delta")
 
         return to2(x, out_dtype, self.out_dtype)
 

@@ -236,7 +236,7 @@ class MLP(Module):
             del d_
 
         if self.tp_reduce:
-            params["backend"].all_reduce(d)
+            params["backend"].all_reduce(d, tag = "mlp")
 
         return to2(d, out_dtype, self.out_dtype)
 
@@ -623,7 +623,7 @@ class GatedMLP(Module):
         if self.num_slices == 0:
             d = torch.zeros_like(x, dtype = self.out_dtype)
             if self.tp_reduce:
-                params["backend"].all_reduce(d, False)
+                params["backend"].all_reduce(d, False, tag = "gated_mlp_zero")
         else:
             qs = params.get("q_mlp_slice")
             r = [qs] if qs is not None else range(0, self.num_slices)
@@ -680,7 +680,7 @@ class GatedMLP(Module):
                     del d_
 
             if self.tp_reduce:
-                params["backend"].all_reduce(d)
+                params["backend"].all_reduce(d, tag = "gated_mlp")
 
         return to2(d, out_dtype, self.out_dtype)
 

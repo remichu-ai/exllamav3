@@ -353,7 +353,7 @@ class ShortConv(Module):
         y = self.out_proj.forward(y.view(bsz, seqlen, self.hidden_size), params)
 
         if self.tp_reduce:
-            params["backend"].all_reduce(y)
+            params["backend"].all_reduce(y, tag = "short_conv")
 
         return to2(y, out_dtype, self.out_dtype)
 

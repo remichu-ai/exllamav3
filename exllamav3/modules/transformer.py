@@ -339,7 +339,7 @@ class ParallelDecoderBlock(Module):
             y1 += y2
 
             if self.tp_reduce:
-                params["backend"].all_reduce(y1)
+                params["backend"].all_reduce(y1, tag = "transformer")
 
             x += y1
 
