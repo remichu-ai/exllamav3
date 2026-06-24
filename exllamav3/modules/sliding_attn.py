@@ -481,7 +481,7 @@ class SlidingAttention(Module):
         if self.num_kv_heads == 0:
             x = torch.zeros_like(x, dtype = self.out_dtype)
             if self.tp_reduce:
-                params["backend"].all_reduce(x, False)
+                params["backend"].all_reduce(x, False, tag = "sliding_attn_zero")
         else:
             bsz, seqlen, _ = x.shape
             attn_mode = params.get("attn_mode", "flash_attn_nc")
@@ -493,7 +493,7 @@ class SlidingAttention(Module):
                 case _:
                     raise ValueError(f"Unknown attn_mode: {attn_mode}")
             if self.tp_reduce:
-                params["backend"].all_reduce(x)
+                params["backend"].all_reduce(x, tag = "sliding_attn")
 
         return to2(x, out_dtype, self.out_dtype)
 

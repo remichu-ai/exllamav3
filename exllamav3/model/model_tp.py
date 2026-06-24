@@ -79,7 +79,7 @@ class Model_TPMixin:
         self.mp_children: list = [None] * (num_devices + 1)
         self.mp_parent_conn: list = [None] * (num_devices + 1)
         self.mp_child_conn: list = [None] * (num_devices + 1)
-        self.tp_producer = SMProducer(buffer_size = 64 * 1024**2)
+        self.tp_producer = SMProducer(buffer_size = 256 * 1024**2)
 
         for rank, device in enumerate(self.active_devices + [-1]):
             log_tp(None, f"Spawning child process: {device}")
@@ -119,6 +119,10 @@ class Model_TPMixin:
         """
         Destroy child processes (when unloading TP model or atexit)
         """
+        # Idempotent: an atexit/weakref hook can fire after the segmented loader has already cleared the
+        # singleton (tp_output_device=None, empty mp_*). In that state there is nothing to tear down.
+        if not self.mp_parent_conn or self.tp_output_device is None:
+            return
         log_tp(None, "Destroying TP context")
 
         # Destroy process group in child processes
@@ -385,6 +389,7 @@ class Model_TPMixin:
         tp_backend: str,
         verbose: bool,
         tp_options: dict,
+        close_stc: bool = True,
     ):
         assert use_per_device is None or reserve_per_device is None
         if dev_limits is None: dev_limits = {}
@@ -469,7 +474,7 @@ class Model_TPMixin:
                 progress.update(idx + 1)
 
             # Append final gather layer
-            if last_module.caps["logits_output"]:
+            if last_module.caps.get("logits_output"):
                 self.tp_worker_dispatch_wait_multi(self.active_devices, mp_model_append_gather, ())
 
             # Final callback, 100% loaded
@@ -480,7 +485,8 @@ class Model_TPMixin:
         self.tp_worker_dispatch_wait_multi(self.active_devices, mp_close_consumer, ())
         producer.close()
 
-        config.stc.close()
+        if close_stc:
+            config.stc.close()
         self.loaded_tp = True
 
         if 'yield' in locals():
@@ -561,6 +567,7 @@ class Model_TPMixin:
         params: dict,
         last_kv_module_idx: int,
         modules: list,
+        return_hidden: bool = False,
     ):
         self.tp_worker_dispatch(-1, mp_cpu_reduce, ())
 
@@ -573,7 +580,8 @@ class Model_TPMixin:
                 params,
                 last_kv_module_idx,
                 False,
-                None
+                None,
+                return_hidden,
             ))
         return_tensors = []
         for device in self.active_devices:

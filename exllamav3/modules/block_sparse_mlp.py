@@ -1019,7 +1019,8 @@ class BlockSparseMLP(Module):
         if self.tp_reduce:
             params["backend"].all_reduce(
                 final_hidden_states,
-                (self.intermediate_size > 0 and self.num_local_experts > 0) or bool(self.shared_experts)
+                (self.intermediate_size > 0 and self.num_local_experts > 0) or bool(self.shared_experts),
+                tag = "moe",
             )
 
         if out_dtype is not None:
