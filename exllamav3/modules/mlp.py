@@ -383,6 +383,10 @@ class GatedMLP(Module):
         intermediate_split_size: int | None = MAX_MLP_INTERMEDIATE,
         interm_dtype: torch.dtype = None,
         act_limit: float = 0.0,
+        # SwiGLU-OAI activation parameters (activation_fn == "swigluoai").
+        # Used by MiniMax-M3's SwiGLU variant: g * sigmoid(alpha*g) * (u + beta).
+        swiglu_alpha: float = 1.702,
+        swiglu_beta: float = 1.0,
         pad_to = 128,
         gates: list[Linear | Module] = None,
         ups: list[Linear | Module] = None,
@@ -400,6 +404,8 @@ class GatedMLP(Module):
         self.intermediate_split_size = intermediate_split_size
         self.pad_to = pad_to
         self.act_limit = act_limit
+        self.swiglu_alpha = swiglu_alpha
+        self.swiglu_beta = swiglu_beta
 
         if key_fused_gate_up:
             assert not intermediate_split_size or intermediate_size <= intermediate_split_size, \
@@ -523,6 +529,9 @@ class GatedMLP(Module):
             case "silu": self.activation_fn_call = ext.silu_mul
             case "relu2": self.activation_fn_call = ext.relu2_mul
             case "gelu": self.activation_fn_call = ext.gelu_mul
+            # SwiGLU-OAI: MiniMax-M3 activation g * sigmoid(alpha*g) * (u + beta).
+            # Has no fused kernel, so it uses a Python closure below.
+            case "swigluoai": self.activation_fn_call = self.swigluoai_mul
 
         self.tp_reduce = False
         self.multi_gu: list[MultiLinear | None] = [None] * self.num_slices
@@ -572,7 +581,14 @@ class GatedMLP(Module):
             self.multi_gu[load_slice] = MultiLinear(self.device, [self.gates[load_slice], self.ups[load_slice]])
 
         self.bc = None
-        if self.num_slices == 1 and self.multi_gu[0] is not None and self.downs[0].inner.bc is not None:
+        # The bsz1 fused (BC_GatedMLP) path only supports silu/gelu/relu2;
+        # swigluoai must fall back to the generic path.
+        if (
+            self.activation_fn in ("silu", "gelu", "relu2")
+            and self.num_slices == 1
+            and self.multi_gu[0] is not None
+            and self.downs[0].inner.bc is not None
+        ):
             mgu = self.multi_gu[0]
             self.bsz1_pa_args = [
                 (device, (2, 1, self.hidden_size), self.interm_dtype, "gu"),
@@ -610,6 +626,18 @@ class GatedMLP(Module):
                 self.multi_gu[i].unload()
                 self.multi_gu[i] = None
 
+
+    def swigluoai_mul(self, gate: torch.Tensor, up: torch.Tensor, out: torch.Tensor, act_limit: float):
+        # SwiGLU-OAI activation used by MiniMax-M3:
+        #   out = gate * sigmoid(alpha * gate) * (up + beta)
+        # Computed in float32 for numerical stability, optional value clamping
+        # via act_limit, then cast back to the output dtype.
+        gate_f = gate.float()
+        up_f = up.float()
+        if act_limit:
+            gate_f = torch.clamp(gate_f, max = act_limit)
+            up_f = torch.clamp(up_f, min = -act_limit, max = act_limit)
+        out.copy_((gate_f * torch.sigmoid(self.swiglu_alpha * gate_f) * (up_f + self.swiglu_beta)).to(out.dtype))
 
     @override
     def forward(
@@ -734,7 +762,9 @@ class GatedMLP(Module):
                 "out_dtype": self.out_dtype,
                 "interm_dtype": self.interm_dtype,
                 "intermediate_split_size": self.intermediate_split_size,
-                "act_limit": self.act_limit
+                "act_limit": self.act_limit,
+                "swiglu_alpha": self.swiglu_alpha,
+                "swiglu_beta": self.swiglu_beta
             },
             "gates": [_export(self.gates[i]) for i in range(self.num_slices)],
             "ups": [_export(self.ups[i]) for i in range(self.num_slices)],

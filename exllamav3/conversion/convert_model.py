@@ -111,6 +111,45 @@ def save_tensor(tensor, filename: str, args):
         }, path)
 
 
+# -- MiniMax-M3 e-score bias export fix -------------------------------------------
+# MiniMax-M3 stores the MoE routing bias (e_score_correction_bias) in a way that
+# must be rounded through bf16->half on export to match the reference runtime.
+# This is a no-op for all other architectures.
+_MINIMAX_M3_ARCHS = {
+    "MiniMaxM3SparseForConditionalGeneration",
+    "MiniMaxM3SparseForCausalLM",
+}
+_MINIMAX_M3_ESCORE_SUFFIX = ".block_sparse_moe.e_score_correction_bias"
+
+
+def apply_minimax_m3_escore_export_fix(q_tensors: dict, config) -> int:
+    """Round MiniMax-M3 e-score routing bias tensors through bf16->half on export.
+
+    Returns the number of tensors fixed (0 for non-MiniMax-M3 models).
+    """
+    if config.architecture not in _MINIMAX_M3_ARCHS:
+        return 0
+
+    fixed = 0
+    for key in list(q_tensors.keys()):
+        if not key.endswith(_MINIMAX_M3_ESCORE_SUFFIX):
+            continue
+
+        source_tensor = config.stc.get_tensor(
+            key,
+            torch.device("cpu"),
+            optional = True,
+            allow_bf16 = True,
+        )
+        if source_tensor is None:
+            continue
+
+        q_tensors[key] = source_tensor.bfloat16().half().contiguous()
+        fixed += 1
+
+    return fixed
+
+
 def prepare_env(args):
     qtensors_dir = os.path.join(args["work_dir"], "qtensors")
     ckpt_dir = os.path.join(args["work_dir"], "ckpt")
@@ -667,6 +706,10 @@ def main(args, job_state):
             for m in module:
                 q_tensors.update(m.get_tensors())
 
+            escore_fixed = apply_minimax_m3_escore_export_fix(q_tensors, config)
+            if escore_fixed:
+                print(f" -- Applied MiniMax-M3 BF16-rounded e-score bias export fix to {escore_fixed} tensor(s)")
+
             # Unload module
             if not module.caps.get("retain_during_quant"):
                 module.unload()
@@ -789,6 +832,10 @@ def main(args, job_state):
             # Collect converted module tensors
             for m in module:
                 q_tensors.update(m.get_tensors())
+
+            escore_fixed = apply_minimax_m3_escore_export_fix(q_tensors, config)
+            if escore_fixed:
+                print(f" -- Applied MiniMax-M3 BF16-rounded e-score bias export fix to {escore_fixed} tensor(s)")
 
             # Unload module
             module.unload()
