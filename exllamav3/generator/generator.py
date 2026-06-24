@@ -16,6 +16,7 @@ import time
 import threading
 from ..tokenizer import MMEmbedding
 from ..util import profile_opt
+from .minimax_m3_env import apply_minimax_m3_env_params
 
 class Generator:
 
@@ -708,6 +709,7 @@ class Generator:
             "positions": positions,
             "recurrent_history": draft_tokens is not None,
         }
+        apply_minimax_m3_env_params(params)
         if self.draft_model:
             params.update(self.draft_model.draft_verifier_params)
         batch_logits = self.model.forward(
