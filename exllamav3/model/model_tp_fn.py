@@ -215,9 +215,16 @@ def mp_model_forward(
     last_kv_module_idx: int,
     prefill: bool,
     single_idx: int,
+    return_hidden: bool = False,
 ):
     """
     Forward pass for parallel slice of a model
+
+    :param return_hidden:
+        Segmented PP+TP boundary flag. When set, the final hidden state is returned only on the TP
+        output device (and None on the other TP devices) instead of relying on an OutputGather module
+        to return logits on a single device. This lets the main process hand the full hidden state off
+        to a following layer-split segment.
     """
     backend = local_context["backend"]
     backend.fwd_barrier()
@@ -257,6 +264,9 @@ def mp_model_forward(
             return None
 
     backend.end_cpu_reduce_jobs()
+    # Segmented boundary: only the output device returns the full hidden state for the overflow handoff.
+    if return_hidden and local_context["device"] != local_context["output_device"]:
+        return None
     return x
 
 
