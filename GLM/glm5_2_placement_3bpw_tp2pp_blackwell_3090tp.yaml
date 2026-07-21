@@ -1,0 +1,27 @@
+# GLM-5.2 EXL3 3.0bpw multi-TP placement probe.
+#
+# Purpose: test same-generation TP grouping:
+#   - TP segment across the two RTX PRO 6000 Blackwell cards for the front
+#   - layer-split middle on RTX 5090 and RTX 4090
+#   - TP segment across all four RTX 3090 cards for the tail + epilog
+#
+# Current completed-rig launch:
+#   CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0,6,7,2,1,3,4,5
+#     cuda:0 = phys0 RTX PRO 6000 Blackwell, 96 GB
+#     cuda:1 = phys6 RTX PRO 6000 Blackwell, 96 GB
+#     cuda:2 = phys7 RTX 5090, 32 GB
+#     cuda:3 = phys2 RTX 4090, 24 GB
+#     cuda:4 = phys1 RTX 3090, 24 GB
+#     cuda:5 = phys3 RTX 3090, 24 GB
+#     cuda:6 = phys4 RTX 3090, 24 GB
+#     cuda:7 = phys5 RTX 3090, 24 GB
+#
+# NOTE: disable GLM_PREFILL_PIPELINE for this topology. The current segmented
+# prefill pipeline is LS-segment-specific and does not run TP segments.
+segments:
+  - {kind: tp, name: blackwell_tp, devices: [0, 1], layers: [0, 48], output_device: 0,
+     options: {tp_backend: nccl, moe_tensor_split: true, placement_yaml: GLM/tp2_attn_equal.yaml}}
+  - {kind: ls, name: rtx5090_mid, devices: [2], layers: [48, 55]}
+  - {kind: ls, name: rtx4090_mid, devices: [3], layers: [55, 60]}
+  - {kind: tp, name: rtx3090_tail_tp, devices: [4, 5, 6, 7], layers: [60, 78], output_device: 7,
+     options: {tp_backend: nccl, moe_tensor_split: true, placement_yaml: GLM/tp4_3090_attn_equal.yaml}, include_epilog: true}

@@ -1,0 +1,24 @@
+# GLM-5.2 EXL3 3.0bpw MUL1 256k serving placement.
+#
+# Derived from the promoted 64k all-LS placement for the 256000-token FP16
+# paged latent cache. The 64k 26/24/6/5/4/4/4/5 split loads at 256k, but GPU 0
+# runs out of memory while lazily allocating the per-layer packed b12x caches.
+# Startup warmup passed with 25/23/6/5/5/5/4/5, but a later 2048-token
+# serving prefill left only 54 MiB on the second Pro and OOMed on a temporary
+# 64 MiB b12x output. Move one additional MoE layer from that Pro onto the
+# remaining four-layer RTX 3090 stage, leaving every tail stage at five layers.
+# Keep the 256k-only contiguous latent mirror disabled in model_config.yaml.
+#
+# CUDA_VISIBLE_DEVICES uses UUIDs in Gallama's model_config.yaml. Logical order:
+# RTX PRO 6000 phys0, RTX PRO 6000 phys6, RTX 5090 phys7, RTX 4090 phys2,
+# RTX 3090 phys1, phys3, phys5, phys4. The final two cards are interchangeable;
+# phys4 is deliberately last so a reset-required card cannot shift Pro ordinals.
+segments:
+  - {kind: ls, name: rtx6000_a, devices: [0], layers: [0, 25]}
+  - {kind: ls, name: rtx6000_b, devices: [1], layers: [25, 47]}
+  - {kind: ls, name: rtx5090,   devices: [2], layers: [47, 53]}
+  - {kind: ls, name: rtx4090,   devices: [3], layers: [53, 58]}
+  - {kind: ls, name: rtx3090_a, devices: [4], layers: [58, 63]}
+  - {kind: ls, name: rtx3090_b, devices: [5], layers: [63, 68]}
+  - {kind: ls, name: rtx3090_c, devices: [6], layers: [68, 73]}
+  - {kind: ls, name: rtx3090_d, devices: [7], layers: [73, 78], include_epilog: true}

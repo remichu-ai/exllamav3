@@ -483,7 +483,7 @@ def ldlq(
 
 def fallback_quant(
     weight: torch.Tensor,
-    q_device: torch.Tensor,
+    q_device: torch.device,
     quant_args: dict,
     pb: ProgressBar | None = None
 ):
@@ -518,7 +518,7 @@ def fallback_quant(
     with torch.cuda.stream(main_stream):
 
         devices = quant_args["devices"]
-        device = weight.device
+        device = torch.device(q_device)
         assert device == torch.device(devices[0])
 
         buffer_device = weight.device
@@ -613,6 +613,7 @@ def finalize_capture_H(H_data: dict, quant_args: dict, verbose: bool):
             H = H_data["H"]
             k = H.shape[0]
             su = (torch.randn(k, device = H_data["device"]).sign() + 1e-5).sign().to(torch.float).unsqueeze(1)
+            su = su.cpu()
             H_data["su"] = su
 
             return True, None, None, su, None
@@ -667,11 +668,15 @@ def finalize_capture_H(H_data: dict, quant_args: dict, verbose: bool):
             dr = torch.arange(k)
             L[dr, dr] = 0
 
-        H_data["L"] = L
-
-        # H is no longer needed except to compute proxy error so move to CPU
+        # These tensors are shared by parallel quantization workers. Cache them
+        # on CPU so workers on another GPU cannot take an unsafe P2P path.
         H = H.cpu()
-        H_data["H"] = H.cpu()
+        L = L.cpu() if L is not None else None
+        su = su.cpu()
+        diag = diag.cpu()
+        H_data["H"] = H
+        H_data["L"] = L
+        H_data["su"] = su
 
         H_data["finalized"] = True
         H_data["diag"] = diag
@@ -1005,21 +1010,12 @@ def quantize_exl3(
 
         # Get H, LDL decomp. and input/output sign flips
         q_fallback, H, L, su, H_diag = finalize_capture_H(H_data, quant_args, verbose)
-        if H is not None and H.is_cuda:
-            H = H.to(device)
-        if L is not None and L.is_cuda:
-            L = L.to(device)
-        if su.is_cuda:
-            su = su.to(device)
-        if H_diag is not None and H_diag.is_cuda:
-            H_diag = H_diag.to(device)
-        sv = (torch.randn(n, device = device).sign() + 1e-5).sign().to(torch.float).unsqueeze(0)
-
-        # Move stored L to CPU (if not already), move working L to device
-        if H_data["L"] is not None:
-            H_data["L"] = H_data["L"].cpu()
         if L is not None:
             L = L.to(device)
+        su = su.to(device)
+        if H_diag is not None:
+            H_diag = H_diag.to(device)
+        sv = (torch.randn(n, device = device).sign() + 1e-5).sign().to(torch.float).unsqueeze(0)
 
         if swap_to_device is not None:
             weight = weight.to(swap_to_device)

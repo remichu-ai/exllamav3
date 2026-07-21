@@ -1,0 +1,8 @@
+# Diagnostic: single-rank MLA attention under TP2. All 64 heads on device 0;
+# device 1 has zero heads and contributes zeros to the attn all-reduce (the
+# existing MLA tp_reduce zero-head path). MoE stays tensor-split 50/50.
+# Purpose: prove/disprove that head-splitting sparse MLA attention has no
+# latency benefit (indexer + gather + kernel are head-invariant at S<=4).
+attn:
+  - {device: 0, first: 0, last: 64}
+  - {device: 1, first: 64, last: 64}

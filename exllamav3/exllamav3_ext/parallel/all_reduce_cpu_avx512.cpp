@@ -8,6 +8,17 @@
 #include <intrin.h>
 #endif
 
+AVX512_TARGET
+static inline __m256i fp32_to_bf16_rne(__m512 value)
+{
+    __m512i bits = _mm512_castps_si512(value);
+    const __m512i one = _mm512_set1_epi32(1);
+    const __m512i bias = _mm512_set1_epi32(0x7fff);
+    __m512i retained_lsb = _mm512_and_si512(_mm512_srli_epi32(bits, 16), one);
+    __m512i rounded = _mm512_add_epi32(bits, _mm512_add_epi32(bias, retained_lsb));
+    return _mm512_cvtepi32_epi16(_mm512_srli_epi32(rounded, 16));
+}
+
 // Add 32 BF16 values from A and B, store to A.
 // Uses vpmovdw (AVX-512BW) to avoid packus + lane-fix permute.
 AVX512_TARGET
@@ -33,11 +44,9 @@ static inline void do32_avx512(uint16_t* __restrict ap, const uint16_t* __restri
     __m512 s_lo = _mm512_add_ps(_mm512_castsi512_ps(a_lo32), _mm512_castsi512_ps(b_lo32));
     __m512 s_hi = _mm512_add_ps(_mm512_castsi512_ps(a_hi32), _mm512_castsi512_ps(b_hi32));
 
-    // Truncate FP32 -> BF16 using vpmovdw (AVX-512BW)
-    // srli extracts the upper 16 bits (BF16), cvtepi32_epi16 packs 16x32 -> 16x16
-    const __m512i rnd = _mm512_set1_epi32(0x8000);
-    __m256i out_lo = _mm512_cvtepi32_epi16(_mm512_srli_epi32(_mm512_add_epi32(_mm512_castps_si512(s_lo), rnd), 16));
-    __m256i out_hi = _mm512_cvtepi32_epi16(_mm512_srli_epi32(_mm512_add_epi32(_mm512_castps_si512(s_hi), rnd), 16));
+    // Round FP32 -> BF16 to nearest-even and pack with vpmovdw (AVX-512BW)
+    __m256i out_lo = fp32_to_bf16_rne(s_lo);
+    __m256i out_hi = fp32_to_bf16_rne(s_hi);
 
     // Combine into single 512-bit register and store
     __m512i result = _mm512_inserti64x4(_mm512_castsi256_si512(out_lo), out_hi, 1);
@@ -67,15 +76,14 @@ static inline void do32_avx512_fused(uint16_t* __restrict dst,
     __m512 s_lo = _mm512_add_ps(_mm512_castsi512_ps(a_lo32), _mm512_castsi512_ps(b_lo32));
     __m512 s_hi = _mm512_add_ps(_mm512_castsi512_ps(a_hi32), _mm512_castsi512_ps(b_hi32));
 
-    const __m512i rnd = _mm512_set1_epi32(0x8000);
-    __m256i out_lo = _mm512_cvtepi32_epi16(_mm512_srli_epi32(_mm512_add_epi32(_mm512_castps_si512(s_lo), rnd), 16));
-    __m256i out_hi = _mm512_cvtepi32_epi16(_mm512_srli_epi32(_mm512_add_epi32(_mm512_castps_si512(s_hi), rnd), 16));
+    __m256i out_lo = fp32_to_bf16_rne(s_lo);
+    __m256i out_hi = fp32_to_bf16_rne(s_hi);
 
     __m512i result = _mm512_inserti64x4(_mm512_castsi256_si512(out_lo), out_hi, 1);
     _mm512_storeu_si512((__m512i*)dst, result);
 }
 
-// A += B (BF16), in-place, round-toward-zero.
+// A += B (BF16), in-place, round-to-nearest-even.
 // Unrolled 4x (128 BF16 values = 256 bytes per iteration) with deep prefetch.
 // Uses regular stores since dst may be re-read by subsequent device accumulations.
 // Assumes count % 64 == 0.

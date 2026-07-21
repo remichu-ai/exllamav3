@@ -5,6 +5,7 @@ from .cohere import CohereModel
 from .cohere2 import Cohere2Model
 from .decilm import DeciLMModel
 from .dflash import DFlashModel
+from .dspark import DSparkModel
 from .dots1 import Dots1Model
 from .ernie4_5 import Ernie4_5Model
 from .ernie4_5_moe import Ernie4_5MoEModel
@@ -16,6 +17,7 @@ from .glm4 import Glm4Model
 from .glm4_moe import Glm4MoeModel
 from .glm4v import Glm4VModel
 from .glm4v_moe import Glm4VMoeModel
+from .glm5_moe_dsa import GlmMoeDsaModel
 from .gpt_oss import GptOssModel
 from .hcxvisionv2 import HCXVisionV2Model
 from .hyperclovax import HyperClovaxModel
@@ -24,6 +26,7 @@ from .lfm2_moe import Lfm2MoeModel
 from .llama import LlamaModel
 from .mimo import MiMoModel
 from .minimax_m2 import MiniMaxM2Model
+from .minimax_m3 import MiniMaxM3Model, MiniMaxM3TextModel
 from .ministral3 import Ministral3Model
 from .mistral import MistralModel
 from .mistral3 import Mistral3Model
@@ -60,6 +63,7 @@ ARCHITECTURES = {
         Cohere2Model,
         DeciLMModel,
         DFlashModel,
+        DSparkModel,
         Dots1Model,
         Ernie4_5Model,
         Ernie4_5MoEModel,
@@ -73,6 +77,7 @@ ARCHITECTURES = {
         Glm4MoeModel,
         Glm4VModel,
         Glm4VMoeModel,
+        GlmMoeDsaModel,
         GptOssModel,
         HCXVisionV2Model,
         HyperClovaxModel,
@@ -81,6 +86,8 @@ ARCHITECTURES = {
         LlamaModel,
         MiMoModel,
         MiniMaxM2Model,
+        MiniMaxM3Model,
+        MiniMaxM3TextModel,
         Ministral3Model,
         MistralModel,
         Mistral3Model,

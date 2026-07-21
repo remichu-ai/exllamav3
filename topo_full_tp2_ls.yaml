@@ -1,0 +1,33 @@
+# Full MiniMax-M3: one TP2 pair (front) + two layer-split segments (mid, tail with epilog).
+#
+# NOTE: multiple concurrent TP segments (e.g. tp->tp->ls) are NOT yet supported -- the main
+# process can host only one NCCL/native process-group coordinator (it runs each TP segment's
+# output device as an in-process pseudo-worker). A second TP segment deadlocks. See
+# experiment_result.md (2026-06-23) and HANDOVER_SEGMENTED_PP_TP_TOPOLOGY.md Phase 3.
+#
+# This topology uses exactly one tp segment + ls overflow, which IS supported. Adjust devices/
+# layer ranges to the host's GPU count and VRAM. Example for a 5-GPU host
+# (e.g. 2xRTX6000 + 5090 + 4090 + 3090):
+segments:
+  - kind: tp
+    name: fast_pair_front
+    devices: [0, 1]
+    layers: [0, 40]
+    output_device: 0
+    options:
+      moe_tensor_split: true
+      tp_backend: nccl
+      tp_dev_limits:
+        attn: 2
+        moe: 2
+        mlp: 2
+        linear: 2
+  - kind: ls
+    name: mid
+    devices: [2]
+    layers: [40, 50]
+  - kind: ls
+    name: tail
+    devices: [3, 4]
+    layers: [50, 60]
+    include_epilog: true

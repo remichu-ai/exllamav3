@@ -2,28 +2,13 @@ import sys, os
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import argparse
-from pathlib import Path
-import tempfile
-import webbrowser
 from exllamav3 import Generator, Job, model_init
 from chat_templates import *
 from chat_util import *
 from chat_io import *
 import torch
 from chat_console import *
-from chat_python import *
 from safetensors.torch import save_file
-
-def get_last_assistant_response(context: list[tuple[str, str | None]], fallback: str) -> str:
-    for _, assistant_response in reversed(context):
-        if assistant_response:
-            return assistant_response
-    return fallback
-
-def write_svg_to_temp(svg: str) -> Path:
-    path = Path(tempfile.gettempdir()) / "extracted_svg.svg"
-    path.write_text(svg, encoding = "utf-8")
-    return path
 
 @torch.inference_mode()
 def main(args):
@@ -48,9 +33,6 @@ def main(args):
     if args.basic_console:
         read_input_fn = read_input_ptk
         streamer_cm = Streamer_basic
-    elif args.mode == "gptoss":
-        read_input_fn = read_input_ptk
-        streamer_cm = Streamer_harmony
     else:
         read_input_fn = read_input_ptk
         streamer_cm = Streamer_rich
@@ -92,7 +74,7 @@ def main(args):
     print("\n" + col_sysprompt + system_prompt.strip() + col_default)
     context = []
     tt = prompt_format.thinktag()
-    banned_strings = [tag for tag in tt if tag] if args.no_think else []
+    banned_strings = [tt[0], tt[1]] if args.no_think else []
     response = ""
     last_tokens = None
 
@@ -137,13 +119,11 @@ def main(args):
                         "/load <filename>   Load stored session from file",
                         "/mli               Toggle multiline input",
                         "/probs             Set number of probs recorded (0 to disable), adds overhead",
-                        "/python            Extract and run the longest code block in a bwrap sandbox",
                         "/r                 Rewind and repeat last prompt",
                         "/save              Save current session to ~/chat_py_session.json",
                         "/save <filename>   Save current session to file",
                         "/save_ids          Save last input IDs to last_ids.safetensors",
                         "/sp                Edit system prompt",
-                        "/svg               Extract SVG from last response and open in browser",
                         "/t                 Tokenize context",
                         "/think             Toggle reasoning mode",
                         "/tps               Toggle tokens/second output",
@@ -284,77 +264,6 @@ def main(args):
                         d = {"ids": last_input_ids}
                     save_file(d, "last_ids.safetensors")
                     print_info(f"Saved IDs to last_ids.safetensors")
-                    continue
-
-                # Extract SVG from last response
-                case "/svg":
-                    svg = extract_svg(get_last_assistant_response(context, response))
-                    if not svg:
-                        print_error(f"No SVG block found in last response")
-                    else:
-                        path = write_svg_to_temp(svg)
-                        print_info(f"Writing SVG to: {path}")
-                        webbrowser.open(path.as_uri())
-                    continue
-
-                # Extract Python from last response and run it in Bubblewrap
-                case "/python":
-                    bwrap = find_bubblewrap()
-                    if not bwrap:
-                        print_error(bubblewrap_help())
-                        continue
-
-                    snippet = extract_longest_codeblock(get_last_assistant_response(context, response))
-                    if not snippet:
-                        print_error("No code block found in last response")
-                        continue
-
-                    lines = snippet.splitlines()
-                    preview = "\n".join(f"{i + 1:>3} | {line}" for i, line in enumerate(lines[:10]))
-                    if len(lines) > 10:
-                        preview += f"\n    | ... ({len(lines) - 10} more lines)"
-                    wayland = find_wayland_display()
-                    backend = find_wayland_matplotlib_backend() if wayland else None
-                    if wayland and backend.name != "Agg":
-                        display_access = (
-                            f" - Wayland display access is enabled using matplotlib's {backend.name} backend; "
-                            "X11 remains unavailable.\n"
-                        )
-                    elif wayland:
-                        display_access = (
-                            " - Wayland display access is enabled, but no Wayland-native matplotlib backend "
-                            "was found; matplotlib will remain headless.\n"
-                        )
-                    else:
-                        display_access = " - No Wayland display is available; graphical libraries will run headless.\n"
-                    warning = (
-                        f"\n{col_error} WARNING! MODEL-GENERATED PYTHON IS ABOUT TO BE EXECUTED:{col_default}\n"
-                        f"{preview}\n\n"
-                        f" - The code will run in a Bubblewrap sandbox with no network, "
-                        f"read-only access to the current Python environment, and a "
-                        f"temporary writable directory.\n{display_access}\n"
-                        f"Press Enter to execute or Esc to cancel"
-                    )
-                    print(warning, end = "", flush = True)
-                    try:
-                        with KeyReader() as keyreader:
-                            keypress = keyreader.getkey(timeout = None)
-                    except KeyboardInterrupt:
-                        keypress = "\x1b"
-                    print()
-
-                    if keypress not in ("\n", "\r"):
-                        print_info("Python execution canceled")
-                        continue
-
-                    print_info("Running Python snippet in Bubblewrap sandbox\n")
-                    returncode, error = run_python_sandboxed(snippet)
-                    if error:
-                        print_error(error)
-                    elif returncode:
-                        print_error(f"Python exited with status {returncode}")
-                    else:
-                        print_info("Python exited successfully")
                     continue
 
                 # Load conversation

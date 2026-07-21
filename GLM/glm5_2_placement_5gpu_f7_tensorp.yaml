@@ -1,0 +1,14 @@
+# GLM-5.2 segmented LS topology for F7/tensor_p path.
+# CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0,5,6,2,1
+# cuda:0 RTX PRO 6000, cuda:1 RTX PRO 6000, cuda:2 RTX 5090,
+# cuda:3 RTX 4090, cuda:4 RTX 3090.
+#
+# This mirrors the autosplit runtime spillover map noted in
+# glm5_2_placement_5gpu.yaml comments (27/32/9/8/2), but encodes it as real
+# segmented topology so --tensor_p + segment_topology_yaml can load.
+segments:
+  - {kind: ls, name: rtx6000_a, devices: [0], layers: [0, 27]}
+  - {kind: ls, name: rtx6000_b, devices: [1], layers: [27, 59]}
+  - {kind: ls, name: rtx5090,   devices: [2], layers: [59, 68]}
+  - {kind: ls, name: rtx4090,   devices: [3], layers: [68, 76]}
+  - {kind: ls, name: rtx3090,   devices: [4], layers: [76, 78], include_epilog: true}

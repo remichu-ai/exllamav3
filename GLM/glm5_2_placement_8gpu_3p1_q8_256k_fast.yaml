@@ -1,0 +1,23 @@
+# GLM-5.2 EXL3 3.1bpw HQ8 MUL1 Q8 256-Ki performance placement.
+#
+# Place final norm/lm_head on the first RTX PRO 6000 and move two tail layers
+# from the final RTX 3090 onto faster GPUs. The older 25/22/6/5/5/5/5/5
+# capacity placement reached real 262144-token prefill twice but the final
+# 3090 missed a 64-MiB attention-output allocation by about 10 MiB, even after
+# moving the epilog. Moving one layer to the RTX 5090 made 256000-token prefill
+# miss a later 32-MiB allocation by about 24 MiB. The second RTX PRO 6000 still
+# had about 5.1 GiB free, so 25/23/7/5/5/5/5/3 uses that headroom and reduces
+# the slow 3090 tail without reducing the 1024-token prefill chunk.
+#
+# Launch mapping:
+#   CUDA_DEVICE_ORDER=PCI_BUS_ID
+#   CUDA_VISIBLE_DEVICES=0,6,7,2,1,3,4,5
+segments:
+  - {kind: ls, name: rtx6000_a, devices: [0], layers: [0, 25], include_epilog: true}
+  - {kind: ls, name: rtx6000_b, devices: [1], layers: [25, 48]}
+  - {kind: ls, name: rtx5090,   devices: [2], layers: [48, 55]}
+  - {kind: ls, name: rtx4090,   devices: [3], layers: [55, 60]}
+  - {kind: ls, name: rtx3090_a, devices: [4], layers: [60, 65]}
+  - {kind: ls, name: rtx3090_b, devices: [5], layers: [65, 70]}
+  - {kind: ls, name: rtx3090_c, devices: [6], layers: [70, 75]}
+  - {kind: ls, name: rtx3090_d, devices: [7], layers: [75, 78]}

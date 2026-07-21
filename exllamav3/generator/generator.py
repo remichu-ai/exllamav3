@@ -1,5 +1,6 @@
 from __future__ import annotations
 import torch
+import os
 from ..model.model import Model
 from ..cache.cache import Cache
 from ..cache.recurrent import RecurrentCache
@@ -16,6 +17,11 @@ import time
 import threading
 from ..tokenizer import MMEmbedding
 from ..util import profile_opt
+from .minimax_m3_env import apply_minimax_m3_env_params
+from ..modules.arch_specific.dspark import (
+    DSparkDraftResult,
+    DSparkPolicyArtifact,
+)
 
 class Generator:
 
@@ -36,6 +42,8 @@ class Generator:
         recurrent_checkpoint_interval: int = None,
         recurrent_checkpoint_interval_pp: int = 32768,
         ngram_match_min: int = 0,
+        dspark_mode: str = "shadow",
+        dspark_policy: DSparkPolicyArtifact | None = None,
         dynamic_draft_tokens: bool = False,
         dynamic_draft_alpha_up: float = 1.30,
         dynamic_draft_alpha_down: float = 0.65,
@@ -82,6 +90,15 @@ class Generator:
 
         :param ngram_match_min:
             Minimum number of tokens to match for n-gram draft (0 = disabled).
+
+        :param dspark_mode:
+            DSpark proposal-depth mode: fixed, shadow, or dynamic. Shadow is
+            the bring-up default and still verifies the full proposal block.
+
+        :param dspark_policy:
+            Frozen confidence/cost policy artifact with calibration provenance.
+            Required for dynamic mode and optional in shadow mode, where its
+            selected length is ignored.
 
         :param dynamic_draft_tokens:
             Adapt the per-round draft length to the workload: each job tracks an exponential moving average of
@@ -141,16 +158,70 @@ class Generator:
         self.pagetable = PageTable(self, cache)
         self.max_total_tokens = PAGE_SIZE * self.pagetable.max_pages
 
-        # Draft model
+        # Draft model / GLM MTP.
+        #
+        # GLM-5.2 MTP is promoted to production via the draft-only-verify path:
+        # each drafted token is verified by a sequential single-token target
+        # forward (seqlen==1, the deterministic decode MoE reduce), not the
+        # generic [current, draft...] seqlen>1 verifier window (unsafe for GLM:
+        # MLA conflates seqlen>1 with prefill and the GLM decode fast paths are
+        # seqlen==1-only). The draft-only-verify path is depth-agnostic; the
+        # draft depth (num_draft_tokens) is the caller's choice.
+        #
+        # The earlier force-reject guard protected against the "draft-cache
+        # allocation blocker", which the 2026-07-07 RESOLUTION reclassified as a
+        # misdiagnosis: the observed first-token flips are the target PREFILL's
+        # own atomicAdd MoE nondeterminism (accepted for production), not an MTP
+        # bug; decode is bit-exact deterministic given a fixed prefill state.
+        #
+        # Escape hatches (off by default):
+        #   GLM_MTP_DRAFT_ONLY_VERIFY=0  -> disable the promoted verifier,
+        #                                    fall back to force-reject.
+        #   GLM_MTP_FORCE_REJECT=1       -> explicitly force-reject every draft
+        #                                    (diagnostic; no speculation).
+        self.mtp_generic_verify = (
+            draft_model is not None and
+            draft_model.caps.get("mtp_draft", False) and
+            os.environ.get("GLM_MTP_GENERIC_VERIFY", "0") == "1"
+        )
+        self.mtp_draft_only_verify = (
+            draft_model is not None and
+            draft_model.caps.get("mtp_draft", False) and
+            not self.mtp_generic_verify and
+            os.environ.get("GLM_MTP_DRAFT_ONLY_VERIFY", "1") != "0"
+        )
+        self.mtp_force_reject = (
+            draft_model is not None and
+            draft_model.caps.get("mtp_draft", False) and
+            (
+                # Explicit opt-in force-reject, OR the promoted verifier was
+                # explicitly disabled (fall back to force-reject, not the
+                # unsafe generic window unless explicitly requested).
+                os.environ.get("GLM_MTP_FORCE_REJECT", "0") == "1" or
+                (not self.mtp_draft_only_verify and not self.mtp_generic_verify)
+            )
+        )
+        self.mtp_force_reject_target_hidden = (
+            self.mtp_force_reject and
+            os.environ.get("GLM_MTP_FORCE_REJECT_TARGET_HIDDEN", "0") == "1"
+        )
+        if self.mtp_force_reject and not self.mtp_force_reject_target_hidden:
+            draft_model = None
+            draft_cache = None
+            self.mtp_force_reject = False
         self.draft_model = draft_model
         self.draft_cache = draft_cache
+        dspark_requested = bool(
+            draft_model is not None and draft_model.caps.get("dspark_draft", False)
+        )
         if draft_model:
             assert not ngram_match_min, \
                 "Cannot use both draft model and n-gram draft."
-            assert draft_cache is not None, \
-                "Must supply cache for draft model"
-            assert draft_cache.max_num_tokens == cache.max_num_tokens, \
-                "Cache and draft cache must be same size"
+            assert draft_cache is not None or self.mtp_force_reject, \
+                "Must supply cache for draft model unless MTP is force-rejected"
+            if draft_cache is not None:
+                assert draft_cache.max_num_tokens == cache.max_num_tokens, \
+                    "Cache and draft cache must be same size"
             assert not draft_model.caps.get("recurrent_states"), \
                 "Speculative decoding with recurrent draft model not supported."
             if num_draft_tokens:
@@ -161,6 +232,30 @@ class Generator:
             self.num_draft_tokens = num_draft_tokens if num_draft_tokens is not None else 4
         else:
             self.num_draft_tokens = 0
+        if dspark_requested:
+            if self.num_draft_tokens != draft_model.caps["default_draft_size"]:
+                raise ValueError(
+                    "DSpark fixed drafting must produce the full proposal block"
+                )
+            self._validate_dspark_mode(dspark_mode, dspark_policy)
+        self.dspark_mode = dspark_mode
+        self.dspark_policy_artifact = dspark_policy
+        self.dspark_policy = dspark_policy.policy if dspark_policy is not None else None
+        self.mtp_draft_only_profile = {}
+        # Generic-verify (seqlen>1 window) instrumentation for the MTP sparse
+        # speed plan (GLM/PLAN_MTP_SPARSE_SPEED_WIN_2026-07-09.md, Phase A).
+        # GLM_MTP_VERIFY_PROFILE=1 synchronized-region profiles the iterate_gen
+        # verify window (host-overhead composition); mtp_verify_accept_pos tracks
+        # cumulative accepted-position counts. Dividing each position by total
+        # windows gives unconditional p1/p2; conditional a2 is p2/p1.
+        self.mtp_verify_profile = {}
+        self.mtp_verify_windows = 0
+        self.mtp_verify_accept_pos = {}
+        self.mtp_sf_trace_windows = 0
+
+        if self.mtp_draft_only_verify:
+            assert self.num_draft_tokens >= 1, \
+                "GLM MTP draft-only-verify requires at least one draft token"
 
         self.ngram_match_min = ngram_match_min
         is_dflash = draft_model is not None and draft_model.caps.get("dflash_draft", False)
@@ -175,6 +270,14 @@ class Generator:
         # Chunking/partitioning
         self.max_batch_size = max_batch_size
         self.max_chunk_size = max_chunk_size
+        # GLM's sparse indexer has auxiliary K state in addition to latent KV.
+        # Multi-request generators page that state with KV so active requests
+        # can safely share a prefix and keep independent tails.
+        self.glm_paged_indexer_cache = (
+            max_batch_size > 1 and
+            self.model.config.architecture == "GlmMoeDsaForCausalLM"
+        )
+        self.glm_deferred_indexer_page_write = False
 
         # Job queues
         self.job_serial = 0
@@ -234,8 +337,72 @@ class Generator:
         if draft_model is not None and draft_model.caps.get("attach_target"):
             draft_model.attach_to(model)
         self.dflash_draft = self.draft_model is not None and self.draft_model.caps.get("dflash_draft", False)
+        self.dspark_draft = self.draft_model is not None and self.draft_model.caps.get("dspark_draft", False)
         self.mtp_draft = self.draft_model is not None and self.draft_model.caps.get("mtp_draft", False)
+        # Preallocate the per-job draft-device buffer that holds the verifier-
+        # exported target hidden. On for the promoted GLM MTP path (avoids a
+        # per-step .clone() allocation; the 2026-07-07 probes showed the
+        # preallocated draft-device buffer was the cleanest capture mode).
+        self.mtp_prealloc_target_hidden = (
+            self.mtp_draft and
+            self.draft_model is not None and
+            os.environ.get("GLM_MTP_PREALLOC_TARGET_HIDDEN", "1") != "0"
+        )
 
+
+    @staticmethod
+    def _validate_dspark_mode(
+        mode: str,
+        policy: DSparkPolicyArtifact | None,
+    ):
+        if mode not in {"fixed", "shadow", "dynamic"}:
+            raise ValueError(f"unsupported DSpark mode: {mode!r}")
+        if policy is not None and not isinstance(policy, DSparkPolicyArtifact):
+            raise TypeError("dspark_policy must be a DSparkPolicyArtifact")
+        if mode == "dynamic" and policy is None:
+            raise ValueError("DSpark dynamic mode requires a frozen policy")
+
+
+    def _glm_speculative_verify_active(self, draft_tokens: torch.Tensor | None) -> bool:
+        """Whether this iteration is a supported GLM multi-token verify window."""
+        return (
+            draft_tokens is not None
+            and self.model.config.architecture == "GlmMoeDsaForCausalLM"
+            and (
+                self.dflash_draft
+                or (self.mtp_draft and self.mtp_generic_verify)
+            )
+        )
+
+
+    def capture_mtp_target_hidden(self, job: Job, target_hidden: torch.Tensor) -> torch.Tensor:
+        if not self.mtp_prealloc_target_hidden:
+            return target_hidden.clone()
+
+        device = None
+        for module in self.draft_model.modules:
+            device = getattr(module, "device", None)
+            if device is not None:
+                break
+        if device is None:
+            device = target_hidden.device
+
+        buf = getattr(job, "_mtp_target_hidden_buffer", None)
+        if (
+            buf is None or
+            tuple(buf.shape) != tuple(target_hidden.shape) or
+            buf.dtype != target_hidden.dtype or
+            buf.device != torch.device(device)
+        ):
+            buf = torch.empty(
+                target_hidden.shape,
+                dtype = target_hidden.dtype,
+                device = device,
+            )
+            job._mtp_target_hidden_buffer = buf
+
+        buf.copy_(target_hidden)
+        return buf
 
     def num_remaining_jobs(self):
         return len(self.pending_jobs) + len(self.active_jobs)
@@ -245,6 +412,92 @@ class Generator:
 
     def num_pending_jobs(self):
         return len(self.pending_jobs)
+
+
+    def enable_host_page_store(
+        self,
+        *,
+        max_pages: int | None = None,
+        max_bytes: int | None = None,
+        pin_memory: bool = True,
+        max_staging_pages: int = 16,
+        max_pending_pages: int | None = None,
+    ):
+        """Enable the GLM background host cache on a parent-owned layer split.
+
+        This remains a programmatic Phase 5 API. Enabling it on GLM forces the
+        page-owned DSA indexer sidecar before the host schema is frozen, so an
+        L2 record can never contain latent KV without the corresponding sparse
+        selection state.
+        """
+        if self.num_remaining_jobs():
+            raise RuntimeError("host page store can only be enabled while the queue is empty")
+        if self.max_batch_size != 1:
+            raise ValueError("the Phase 5 host page store requires generator batch size 1")
+        if self.draft_model is not None:
+            raise ValueError("the Phase 5 host page store does not support draft models")
+        if self.model.config.architecture != "GlmMoeDsaForCausalLM":
+            raise ValueError("the Phase 5 host page store currently supports GLM only")
+        parent_owned_segmented_ls = (
+            self.model.loaded_segmented
+            and not self.model.loaded_hybrid
+            and all(segment.kind == "ls" for segment in self.model.segments)
+        )
+        if self.model.loaded_hybrid or (
+            self.model.loaded_tp and not parent_owned_segmented_ls
+        ):
+            raise ValueError(
+                "the Phase 5 host page store supports layer split but not TP worker caches"
+            )
+
+        indexer_layers = 0
+        for layer in self.cache.layers.values():
+            attention = layer.attention
+            if getattr(attention, "glm_indexer_wk", None) is None:
+                continue
+            layer.ensure_indexer(attention.glm_indexer_head_dim)
+            layer.paged_indexer = True
+            indexer_layers += 1
+        if not indexer_layers:
+            raise ValueError("GLM checkpoint has no DSA indexer layers to preserve")
+
+        # Pages produced before the sidecar existed are latent-only and cannot
+        # become valid sparse host records. Drop their prompt-cache metadata.
+        if any(page.kv_position for page in self.pagetable.all_pages):
+            self.pagetable.reset_page_table()
+
+        from ..cache.host_page_store import HostPageStore
+        store = HostPageStore(
+            self.cache,
+            max_pages=max_pages,
+            max_bytes=max_bytes,
+            pin_memory=pin_memory,
+            max_staging_pages=max_staging_pages,
+            max_pending_pages=max_pending_pages,
+        )
+        # Never start a new D2H batch while prefill, decode, or verification is
+        # active. This server's PCIe boundary traffic is measurably sensitive
+        # to host copies; queued L2 admission remains optional and bounded.
+        store.set_activity_predicate(lambda: self.num_remaining_jobs() > 0)
+        self.glm_paged_indexer_cache = True
+        self.glm_deferred_indexer_page_write = True
+        self.pagetable.set_host_page_store(store)
+        return store
+
+
+    def disable_host_page_store(self):
+        """Disable and clear the process-local host cache while the queue is idle."""
+        if self.num_remaining_jobs():
+            raise RuntimeError("host page store can only be disabled while the queue is empty")
+
+        store = self.pagetable.host_page_store
+        self.pagetable.set_host_page_store(None)
+        self.glm_paged_indexer_cache = (
+            self.max_batch_size > 1 and
+            self.model.config.architecture == "GlmMoeDsaForCausalLM"
+        )
+        self.glm_deferred_indexer_page_write = False
+        return store
 
 
     def clear_queue(self):
@@ -368,6 +621,10 @@ class Generator:
                     "time_enqueued": float  - time from job was enqueued until it started, in seconds
                     "time_prefill": float  - time to first token, in seconds
                     "time_generate": float  - time to last token, in seconds
+                    "cached_pages": int  - number of full prompt pages reused from GPU or RAM
+                    "cached_tokens": int  - total prompt tokens reused from GPU or RAM
+                    "kv_ram_pages": int  - number of full KV pages restored from host RAM
+                    "kv_ram_tokens": int  - KV tokens restored from host RAM
                     optional, if SD enabled:
                         "accepted_draft_tokens": int
                         "rejected_draft_tokens": int
@@ -395,11 +652,54 @@ class Generator:
         # Generation with draft model
         if self.draft_model:
             if self.dflash_draft:
-                draft_tokens = self.iterate_draftmodel_dflash_gen(results)
-                self.iterate_gen(results, draft_tokens)
+                draft_output = self.iterate_draftmodel_dflash_gen(results)
+                if self.dspark_draft and draft_output is not None:
+                    draft_tokens = self._select_dspark_draft_tokens(draft_output)
+                else:
+                    draft_tokens = draft_output
+                active_draft_tokens = (
+                    draft_tokens.shape[-1]
+                    if draft_tokens is not None
+                    else self.num_draft_tokens
+                )
+                configured_draft_tokens = self.num_draft_tokens
+                self.num_draft_tokens = active_draft_tokens
+                try:
+                    self.iterate_gen(results, draft_tokens)
+                finally:
+                    self.num_draft_tokens = configured_draft_tokens
             elif self.mtp_draft:
-                draft_tokens = self.iterate_draftmodel_mtp_gen(results)
-                self.iterate_gen(results, draft_tokens)
+                if self.mtp_draft_only_verify:
+                    draft_tokens = self.iterate_draftmodel_mtp_gen(results)
+                    if draft_tokens is None:
+                        self.iterate_gen(results)
+                    else:
+                        draft_tokens_by_job = {}
+                        row = 0
+                        for job in self.active_jobs:
+                            if not job.is_prefill_done():
+                                continue
+                            draft_tokens_by_job[job] = draft_tokens[row:row + 1, :].clone()
+                            row += 1
+                        self.iterate_gen(results)
+                        self.iterate_mtp_draft_only_verify_gen(results, draft_tokens_by_job)
+                elif self.draft_model.caps.get("mtp_force_reject", False):
+                    self.iterate_gen(results)
+                elif self.mtp_generic_verify:
+                    draft_tokens = self.iterate_draftmodel_mtp_gen(results)
+                    if draft_tokens is None:
+                        self.iterate_gen(results)
+                    else:
+                        self.iterate_gen(results, draft_tokens)
+                else:
+                    # GLM MTP must never use the generic seqlen>1 verifier window
+                    # (iterate_gen with drafts): MLA conflates seqlen>1 with
+                    # prefill, which is unsafe for GLM's seqlen==1-only decode
+                    # fast paths and has a depth>1 draft-cache rewind gap. Only
+                    # the draft-only-verify path (seqlen==1 target forwards) is
+                    # supported for GLM MTP. Fall back to force-reject rather
+                    # than silently diverge.
+                    self.iterate_gen(results)
             else:
                 draft_tokens = self.iterate_draftmodel_gen(results)
                 self.iterate_gen(results, draft_tokens)
@@ -588,6 +888,7 @@ class Generator:
                 "block_table": block_index,
                 "cache": self.draft_cache,
                 "cache_seqlens": cache_seqlens,
+                "disable_decode_segment_graph": True,
             }
             batch_state = self.draft_model.forward(batch_ids, params)
             lm_head = self.model.modules[self.model.logit_layer_idx]
@@ -600,6 +901,297 @@ class Generator:
 
 
         return self.draft_ids_pinned[:, :window]
+
+
+    def _rewind_speculative_model(self, model, num_tokens: int, cache_attr: str):
+        if num_tokens <= 0:
+            return
+        rewinds = getattr(self, cache_attr, None)
+        if rewinds is None:
+            rewinds = [
+                rewind
+                for module in model
+                if (rewind := getattr(module, "rewind_speculative", None)) is not None
+            ]
+            setattr(self, cache_attr, rewinds)
+        for rewind in rewinds:
+            rewind(num_tokens)
+
+
+    def rewind_target_model(self, num_tokens: int):
+        self._rewind_speculative_model(
+            self.model,
+            num_tokens,
+            "_target_speculative_rewinds",
+        )
+
+
+    def rewind_mtp_draft_model(self, num_tokens: int):
+        self._rewind_speculative_model(
+            self.draft_model,
+            num_tokens,
+            "_draft_speculative_rewinds",
+        )
+
+
+    def iterate_mtp_draft_only_verify_gen(self, results: list, draft_tokens_by_job: dict):
+        """
+        GLM MTP runtime verifier.
+
+        The current target token has already been run by iterate_gen(), so this
+        verifies accepted draft tokens one by one from the post-current cache
+        state. This avoids the GLM-unsafe generic [current, draft...] target
+        window while still allowing multi-token MTP.
+        """
+
+        pending = []
+        completed_jobs = []
+        requeuing_jobs = []
+        debug = os.environ.get("GLM_MTP_DEBUG", "0") == "1"
+        profile = os.environ.get("GLM_MTP_DRAFT_ONLY_PROFILE", "0") == "1"
+        profile_sync = os.environ.get("GLM_MTP_DRAFT_ONLY_PROFILE_SYNC", "1") != "0"
+        if profile and not self.mtp_draft_only_profile:
+            self.mtp_draft_only_profile = {}
+
+        def prof_start():
+            if profile_sync and torch.cuda.is_available():
+                torch.cuda.synchronize()
+            return time.perf_counter()
+
+        def prof_end(name: str, t0: float):
+            if not profile:
+                return
+            if profile_sync and torch.cuda.is_available():
+                torch.cuda.synchronize()
+            self.mtp_draft_only_profile.setdefault(name, []).append((time.perf_counter() - t0) * 1000.0)
+
+        t_total = prof_start() if profile else 0.0
+        draft_len = self.num_draft_tokens
+
+        # iterate_draftmodel_mtp_gen() speculatively wrote rows for all drafted
+        # tokens. Row 0 corresponds to the real current input and can remain;
+        # later rows must be replaced with target-hidden-backed rows as their
+        # drafts are accepted.
+        t = prof_start() if profile else 0.0
+        self.rewind_mtp_draft_model(draft_len - 1)
+        prof_end("initial_draft_rewind", t)
+
+        t = prof_start() if profile else 0.0
+        for job in self.active_jobs:
+            if not job.is_prefill_done():
+                continue
+            assert len(job.sequences) == 1, "GLM MTP draft-only verifier supports single-sequence jobs only"
+            draft = draft_tokens_by_job.get(job)
+            if draft is None:
+                continue
+            seq = job.sequences[0]
+            current_token = seq.sequence_ids.torch_slice(seq.kv_position, None)
+            if current_token.shape[-1] != 1:
+                continue
+            if int(current_token.item()) != int(draft[0, 0].item()):
+                if debug:
+                    print(
+                        "[glm_mtp] reject "
+                        f"new_tokens={job.new_tokens} kv={seq.kv_position} "
+                        f"current={int(current_token.item())} draft={int(draft[0, 0].item())}",
+                        flush = True,
+                    )
+                job.rejected_draft_tokens += draft_len
+                continue
+            if job.mtp_last_hidden is None:
+                if debug:
+                    print(
+                        "[glm_mtp] reject_no_hidden "
+                        f"new_tokens={job.new_tokens} kv={seq.kv_position} "
+                        f"current={int(current_token.item())}",
+                        flush = True,
+                    )
+                job.rejected_draft_tokens += draft_len
+                continue
+
+            if debug:
+                page_positions = [page.kv_position for page in seq.allocated_pages[:3]]
+                print(
+                    "[glm_mtp] accept "
+                    f"new_tokens={job.new_tokens} kv={seq.kv_position} "
+                    f"current={int(current_token.item())} draft={int(draft[0, 0].item())} "
+                    f"pages={page_positions}",
+                    flush = True,
+                )
+            job.accepted_draft_tokens += 1
+            pending.append({
+                "job": job,
+                "draft": draft,
+                "draft_idx": 0,
+                "target_hidden": job.mtp_last_hidden,
+            })
+        prof_end("initial_job_scan", t)
+
+        while pending:
+            t_loop = prof_start() if profile else 0.0
+            batch_ids_list = []
+            target_hidden_list = []
+            active_records = []
+            max_seq_len = 0
+            t = prof_start() if profile else 0.0
+            for rec in pending:
+                job = rec["job"]
+                if job not in self.active_jobs:
+                    continue
+                batch_ids_list += job.get_input_ids_list(add_to_cache = True)
+                target_hidden_list.append(rec["target_hidden"])
+                active_records.append(rec)
+                max_seq_len = max(max_seq_len, job.get_max_seq_len() + 1)
+
+            if not active_records:
+                prof_end("verify_batch_build", t)
+                prof_end("verify_loop_total", t_loop)
+                break
+
+            batch_size = len(active_records)
+            max_pages_batch = (max_seq_len + PAGE_SIZE - 1) // PAGE_SIZE
+            block_index = torch.zeros((batch_size, max_pages_batch), dtype = torch.int32)
+            cache_seqlens = torch.zeros((batch_size,), dtype = torch.int32)
+            for row, rec in enumerate(active_records):
+                seq = rec["job"].sequences[0]
+                seq_block_index = seq.block_index_tensor[:, :max_pages_batch]
+                block_index[row:row + 1, :seq_block_index.shape[-1]].copy_(seq_block_index)
+                cache_seqlens[row] = seq.kv_position
+
+            batch_ids = torch.cat(batch_ids_list, dim = 0)
+            target_hidden_in = torch.cat(target_hidden_list, dim = 0)
+            prof_end("verify_batch_build", t)
+
+            t = prof_start() if profile else 0.0
+            self.draft_model.prefill(
+                input_ids = batch_ids,
+                params = {
+                    "target_hidden": target_hidden_in,
+                    "attn_mode": "flash_attn",
+                    "block_table": block_index,
+                    "cache": self.draft_cache,
+                    "cache_seqlens": cache_seqlens,
+                    "disable_decode_segment_graph": True,
+                },
+            )
+            prof_end("draft_prefill_target_hidden", t)
+
+            verify_num_tokens = 1
+            verify_offsets = torch.arange(verify_num_tokens, dtype = cache_seqlens.dtype)
+            verify_cache_locs = cache_seqlens.view(-1, 1) + verify_offsets.view(1, -1)
+            params = {
+                "attn_mode": "flash_attn",
+                "block_table": block_index,
+                "cache": self.cache,
+                "cache_seqlens": cache_seqlens,
+                "glm_forward_mode": "target_verify",
+                "glm_verify_num_tokens": verify_num_tokens,
+                "glm_verify_cache_locs": verify_cache_locs,
+                "glm_verify_positions": verify_cache_locs,
+                "glm_verify_allow_mask": None,
+                "glm_capture_hidden": True,
+            }
+            if self.glm_paged_indexer_cache:
+                params["glm_paged_indexer_cache"] = True
+                if self.glm_deferred_indexer_page_write:
+                    params["glm_paged_indexer_deferred_write"] = True
+            if batch_size > 1:
+                params["disable_decode_segment_graph"] = True
+            apply_minimax_m3_env_params(params)
+            params.update(self.draft_model.draft_verifier_params)
+            t = prof_start() if profile else 0.0
+            batch_logits = self.model.forward(
+                input_ids = batch_ids,
+                params = params,
+            )
+            prof_end("target_verify_forward", t)
+            target_hidden_out = params.get("export_states")[-1]
+
+            next_pending = []
+            t = prof_start() if profile else 0.0
+            for row, rec in enumerate(active_records):
+                job = rec["job"]
+                job.prepare_logit_mask()
+                job.prepare_sampling_past_ids()
+                token_logits = batch_logits[row:row + 1, :, :]
+                next_token, next_k_tokens, next_k_probs, next_prob = job.receive_logits(token_logits)
+                sampled_id = int(next_token.item())
+                next_draft_idx = rec["draft_idx"] + 1
+
+                draft_match = (
+                    next_draft_idx < draft_len and
+                    sampled_id == int(rec["draft"][0, next_draft_idx].item())
+                )
+                eos, _, rq = job.receive_sample(
+                    token_logits,
+                    next_token,
+                    next_k_tokens,
+                    next_k_probs,
+                    next_prob,
+                    results,
+                )
+                if debug:
+                    seq = job.sequences[0]
+                    page_positions = [page.kv_position for page in seq.allocated_pages[:3]]
+                    print(
+                        "[glm_mtp] verify_next "
+                        f"new_tokens={job.new_tokens} kv={seq.kv_position} "
+                        f"token={sampled_id} draft_idx={next_draft_idx} "
+                        f"match={draft_match} pages={page_positions}",
+                        flush = True,
+                    )
+                    if (
+                        next_draft_idx < draft_len and
+                        not draft_match and
+                        not eos and
+                        not rq
+                    ):
+                        print(
+                            "[glm_mtp] reject_tail "
+                            f"new_tokens={job.new_tokens} kv={seq.kv_position} "
+                            f"sampled={sampled_id} "
+                            f"draft={int(rec['draft'][0, next_draft_idx].item())}",
+                            flush = True,
+                        )
+
+                job.mtp_last_hidden = self.capture_mtp_target_hidden(
+                    job,
+                    target_hidden_out[row:row + 1, :, :],
+                )
+                if len(job.sequences) == 1 and rq:
+                    requeuing_jobs.append(job)
+                elif eos:
+                    completed_jobs.append(job)
+                elif draft_match:
+                    job.accepted_draft_tokens += 1
+                    next_pending.append({
+                        "job": job,
+                        "draft": rec["draft"],
+                        "draft_idx": next_draft_idx,
+                        "target_hidden": job.mtp_last_hidden,
+                    })
+                elif next_draft_idx < draft_len:
+                    job.rejected_draft_tokens += draft_len - next_draft_idx
+
+            prof_end("sample_accept_bookkeeping", t)
+            pending = next_pending
+            prof_end("verify_loop_total", t_loop)
+
+        t = prof_start() if profile else 0.0
+        num_jobs = self.num_remaining_jobs()
+        for job in completed_jobs + requeuing_jobs:
+            job.deallocate_pages()
+            if job in self.active_jobs:
+                self.active_jobs.remove(job)
+
+        for job in requeuing_jobs:
+            rq_job = job.prepare_for_requeue()
+            self.pending_jobs.insert(0, rq_job)
+
+        if num_jobs and not self.num_remaining_jobs():
+            self.pagetable.defrag()
+        prof_end("completion_cleanup", t)
+        prof_end("draft_only_total", t_total)
 
 
     # TODO: Refactor, share code with other draft fns
@@ -651,16 +1243,46 @@ class Generator:
             "cache": self.draft_cache,
             "cache_seqlens": cache_seqlens,
         }
+        if self.dspark_draft and self.dspark_policy is not None and self.dspark_mode != "fixed":
+            params["dspark_depth_policy"] = self.dspark_policy
         out_state = self.draft_model.forward(
             input_ids = batch_ids,
             params = params,
         )
         new_ids = self.draft_model.sample_from_state(out_state, params)
 
+        if self.dspark_draft:
+            if not isinstance(new_ids, DSparkDraftResult):
+                raise TypeError("DSpark draft model must return DSparkDraftResult")
+            return new_ids
+
         # Crop out the first token after sampling to keep batch contiguous for lm_head
         new_ids = new_ids[:, 1:]
         self.draft_ids_pinned[:batch_size, :self.num_draft_tokens].copy_(new_ids[:batch_size, :self.num_draft_tokens])
         return self.draft_ids_pinned
+
+
+    def _select_dspark_draft_tokens(
+        self,
+        result: DSparkDraftResult,
+    ) -> torch.Tensor:
+        batch_size = result.tokens.shape[0]
+        if result.tokens.shape[1] != self.num_draft_tokens:
+            raise ValueError("DSpark result must contain the full proposal block")
+
+        # Dynamic grouping for multi-request batches is intentionally deferred;
+        # Verifying the full block keeps requests independent and matches fixed mode.
+        if self.dspark_mode == "dynamic" and batch_size == 1:
+            selected = int(result.lengths[0].item())
+            if not 1 <= selected <= self.num_draft_tokens:
+                raise ValueError(f"invalid DSpark selected length: {selected}")
+        else:
+            selected = self.num_draft_tokens
+
+        self.draft_ids_pinned[:batch_size, :selected].copy_(
+            result.tokens[:, :selected]
+        )
+        return self.draft_ids_pinned[:batch_size, :selected]
 
 
     def iterate_ngram_gen(self, results: list):
@@ -710,6 +1332,70 @@ class Generator:
 
 
     def iterate_gen(self, results: list, draft_tokens: torch.Tensor | None = None):
+        # Phase A instrumentation (see comment in __init__). Profile is gated
+        # by GLM_MTP_VERIFY_PROFILE; acceptance counters are always maintained.
+        _vp = os.environ.get("GLM_MTP_VERIFY_PROFILE", "0") == "1"
+        _vps = os.environ.get("GLM_MTP_VERIFY_PROFILE_SYNC", "1") != "0"
+        _sf_trace = os.environ.get("GLM_MTP_VERIFY_SHARED_TOPK_WINDOW_TRACE", "0").strip().lower() not in (
+            "", "0", "false", "no", "off")
+        try:
+            _sf_trace_limit = int(os.environ.get("GLM_MTP_VERIFY_SHARED_TOPK_WINDOW_TRACE_LIMIT", "64") or "64")
+        except ValueError:
+            _sf_trace_limit = 64
+
+        def _sf_trace_state():
+            def _walk_modules(module):
+                yield module
+                for child in getattr(module, "modules", []) or []:
+                    yield from _walk_modules(child)
+
+            full = 0
+            valid = 0
+            positions = []
+            lengths = []
+            first = None
+            for root_module in self.model.modules:
+                for module in _walk_modules(root_module):
+                    if getattr(module, "glm_indexer_wq_b", None) is None:
+                        continue
+                    full += 1
+                    pos = int(getattr(module, "_glm_idx_cached_topk_pos", -1))
+                    klen = int(getattr(module, "_glm_idx_kcache_len", 0))
+                    if first is None:
+                        first = (getattr(module, "layer_idx", "?"), pos, klen)
+                    if getattr(module, "_glm_idx_cached_topk", None) is not None and pos >= 0:
+                        valid += 1
+                        positions.append(pos)
+                    lengths.append(klen)
+            if full == 0:
+                return "full=0"
+            first_s = "none" if first is None else f"L{first[0]}:pos={first[1]}:klen={first[2]}"
+            pos_s = "none" if not positions else f"{min(positions)}..{max(positions)}"
+            len_s = "none" if not lengths else f"{min(lengths)}..{max(lengths)}"
+            return f"valid={valid}/{full} first={first_s} pos_range={pos_s} klen_range={len_s}"
+
+        def _sf_trace_print(phase, **fields):
+            if not _sf_trace:
+                return
+            if self.mtp_sf_trace_windows >= _sf_trace_limit:
+                return
+            extra = " ".join(f"{k}={v}" for k, v in fields.items())
+            print(f"[MTP SF WINDOW] phase={phase} {extra} state={_sf_trace_state()}", flush=True)
+
+        def _vp_start():
+            if _vps and torch.cuda.is_available():
+                torch.cuda.synchronize()
+            return time.perf_counter()
+        def _vp_end(name, t0):
+            if not _vp:
+                return
+            if _vps and torch.cuda.is_available():
+                torch.cuda.synchronize()
+            self.mtp_verify_profile.setdefault(name, []).append(
+                (time.perf_counter() - t0) * 1000.0)
+        _glm_speculative_verify = self._glm_speculative_verify_active(draft_tokens)
+        _vp_verify = _glm_speculative_verify
+        _vp_t = _vp_start() if _vp else 0.0      # verify_batch_build region
 
         # Get shape of active batch
         # Only jobs that have finished prefill can participate in token generation. The maximum sequence length
@@ -805,12 +1491,101 @@ class Generator:
             "recurrent_history": draft_tokens is not None,
             "pinned_staging": True,
         }
+        if self.glm_paged_indexer_cache:
+            params["glm_paged_indexer_cache"] = True
+            if self.glm_deferred_indexer_page_write:
+                params["glm_paged_indexer_deferred_write"] = True
+        if self.model.config.architecture == "GlmMoeDsaForCausalLM":
+            concurrent_graph = (
+                os.environ.get("GLM_CONCURRENT_DECODE_SEGMENT_GRAPH", "0") == "1"
+                and draft_tokens is None
+            )
+            sequence_ids = tuple(job.serial_number for job in batch_jobs)
+            previous_ids = getattr(self, "_glm_decode_sequence_ids", None)
+            previous_graph = getattr(
+                self, "_glm_concurrent_graph_enabled", None
+            )
+            graph_transitioned = (
+                previous_ids != sequence_ids
+                or previous_graph != concurrent_graph
+            )
+            if graph_transitioned:
+                self._glm_decode_graph_epoch = getattr(
+                    self, "_glm_decode_graph_epoch", 0
+                ) + 1
+            self._glm_decode_sequence_ids = sequence_ids
+            self._glm_concurrent_graph_enabled = concurrent_graph
+            graph_state_ready = not graph_transitioned
+            params["glm_decode_graph_epoch"] = self._glm_decode_graph_epoch
+            if batch_size > 1:
+                # Concurrent outer graphs are experimental and require one eager
+                # transition step whenever compact-batch ownership changes. That
+                # step lets the paged indexer hydrate/reassign its fixed row slabs
+                # before a graph reuses them for the new row ordering.
+                if not concurrent_graph or not graph_state_ready:
+                    params["disable_decode_segment_graph"] = True
+                else:
+                    params["glm_concurrent_segment_graph"] = True
+            elif concurrent_graph and not graph_state_ready:
+                # Returning from slabs to B1 likewise needs one eager step to
+                # rebuild the single-sequence contiguous indexer workspace.
+                params["disable_decode_segment_graph"] = True
+            # The latent MLA row fallback and concurrent graph both use this
+            # stable compact-row ownership identity for slab transition checks.
+            params["glm_concurrent_sequence_ids"] = sequence_ids
+            if batch_size > 1 and not getattr(self, "_glm_concurrent_logged", False):
+                common_pages = 0
+                if block_index.shape[0] >= 2:
+                    max_common = min(
+                        (int(v.item()) + PAGE_SIZE - 1) // PAGE_SIZE
+                        for v in cache_seqlens[:2]
+                    )
+                    common_pages = int((
+                        block_index[0, :max_common] == block_index[1, :max_common]
+                    ).sum().item())
+                print(
+                    "[GLM CONCURRENT] "
+                    f"batch={batch_size} cache_seqlens={cache_seqlens.tolist()} "
+                    f"common_prefix_pages={common_pages} "
+                    f"paged_indexer={self.glm_paged_indexer_cache}",
+                    flush=True,
+                )
+                self._glm_concurrent_logged = True
+        apply_minimax_m3_env_params(params)
         if self.draft_model:
             params.update(self.draft_model.draft_verifier_params)
+        if _glm_speculative_verify:
+            verify_num_tokens = draft_tokens.shape[-1] + 1
+            verify_offsets = torch.arange(verify_num_tokens, dtype = cache_seqlens.dtype)
+            verify_cache_locs = cache_seqlens.view(-1, 1) + verify_offsets.view(1, -1)
+            verify_base_positions = positions if positions is not None else cache_seqlens
+            params["glm_forward_mode"] = "target_verify"
+            params["glm_verify_num_tokens"] = verify_num_tokens
+            params["glm_verify_cache_locs"] = verify_cache_locs
+            params["glm_verify_positions"] = verify_base_positions.view(-1, 1) + verify_offsets.view(1, -1)
+            params["glm_verify_allow_mask"] = None
+            params["glm_capture_hidden"] = True
+            _sf_trace_print(
+                "pre_forward",
+                window = self.mtp_sf_trace_windows,
+                cs = int(cache_seqlens[0].item()) if cache_seqlens.numel() else -1,
+                verify_tokens = verify_num_tokens,
+                draft_tokens = draft_tokens.shape[-1],
+            )
+        _vp_end("verify_batch_build", _vp_t)
+        _vp_t = _vp_start() if _vp else 0.0      # verify_forward region
         batch_logits = self.model.forward(
             input_ids = batch_ids,
             params = params,
         )
+        if _glm_speculative_verify:
+            _sf_trace_print(
+                "post_forward",
+                window = self.mtp_sf_trace_windows,
+                logits_s = batch_logits.shape[1],
+            )
+        _vp_end("verify_forward", _vp_t)
+        _vp_t = _vp_start() if _vp else 0.0      # verify_post_forward region
 
         # Keep only the fields needed below for draft-cache updates and drop the params dict so it cannot extend
         # references to recurrent state objects past this iteration.
@@ -842,6 +1617,8 @@ class Generator:
         completed_jobs = []
         requeuing_jobs = []
         accepted_lengths = []
+        _vp_end("verify_post_forward", _vp_t)
+        _vp_t = _vp_start() if _vp else 0.0      # verify_sample_accept region
         rewound_jobs = set()
         j = 0
 
@@ -868,15 +1645,10 @@ class Generator:
                     r -= rp
             return num_rejected
 
-        # Without a draft, each job samples exactly one independent token, so all sampler chains
-        # are launched first and the results collected in a second pass: the first collect
-        # absorbs the whole GPU tail and the remaining reads are cheap, instead of one full
-        # launch-to-readback round trip per job. Sampler launch order (and with it each job's
-        # RNG draw) matches the serial loop exactly. Per-job constraints (filters, penalties)
-        # are unaffected because no job's token depends on another job's result.
+        # Without a draft, each job samples one independent token. Launch every sampler first,
+        # then collect through one pinned transfer and one synchronization for the whole batch.
+        serial_jobs = self.active_jobs
         if draft_tokens is None and batch_logits.shape[1] == 1:
-            # Single-token results stage through one pinned buffer and one synchronize, so the
-            # batch pays one launch-to-readback round trip instead of one per job
             pinned = self.sample_pinned
             if pinned is None or pinned.shape[0] < batch_size:
                 self.sample_pinned = pinned = torch.empty(
@@ -918,111 +1690,191 @@ class Generator:
                 elif eos:
                     completed_jobs.append(job)
                 accepted_lengths.append(1)
+            serial_jobs = ()
 
-        # With a draft, positions within a job are consumed strictly serially: acceptance of
-        # position n gates position n+1, and constrained-decoding masks and sampling past IDs
-        # must advance between positions.
-        else:
-            for idx, (job, a, b) in enumerate(zip(self.active_jobs, logit_mapping[:-1], logit_mapping[1:])):
-                if a == b: continue
-                job_logits = batch_logits[a:b, :, :]
-                accepted_length = 1
-                rejected = 0
+        # Draft positions remain serial within each job because acceptance and filter state for
+        # position n determine whether position n+1 can be consumed.
+        for idx, (job, a, b) in enumerate(zip(serial_jobs, logit_mapping[:-1], logit_mapping[1:])):
+            if a == b: continue
+            if _vp_verify:
+                self.mtp_verify_windows += 1
+            trace_window = self.mtp_sf_trace_windows if _vp_verify else -1
+            trace_reject_reason = "none"
+            trace_rejected = 0
+            job_logits = batch_logits[a:b, :, :]
+            accepted_length = 1
+            fast_accept = (
+                os.environ.get("GLM_MTP_FAST_ACCEPT", "0") == "1"
+                and _glm_speculative_verify
+                and b - a == 1
+                and len(job.sequences) == 1
+                and len(job.filters) == 0
+                and not job.return_probs
+                and job.return_top_tokens == 0
+                and not job.return_logits
+                and job.device_logit_mask is None
+                and not job.sampler.reqs_past_ids
+                and job.sampler.__class__.__name__ == "ArgmaxSampler"
+            )
+            if fast_accept:
+                fast_sample_t = time.perf_counter() if _vp else 0.0
+                next_tokens_fast, _, _, _ = job.receive_logits(job_logits)
+                next_tokens_fast = next_tokens_fast.cpu()
+                draft_tokens_fast = draft_tokens[j, :batch_logits.shape[1] - 1].cpu()
+                fast_sample_ms = (time.perf_counter() - fast_sample_t) * 1000.0 if _vp else 0.0
+            else:
+                next_tokens_fast = None
+                draft_tokens_fast = None
+                fast_sample_ms = 0.0
+            rejected = 0
 
-                for i in range(batch_logits.shape[1]):
-                    token_logits = job_logits[:, i:i + 1, :]
+            fast_loop_t = time.perf_counter() if (_vp and fast_accept) else 0.0
+            fast_receive_ms = 0.0
+            for i in range(batch_logits.shape[1]):
+                token_logits = job_logits[:, i:i + 1, :]
+                if fast_accept:
+                    next_token = next_tokens_fast[:, i:i + 1]
+                    next_k_tokens, next_k_probs, next_prob = None, None, None
+                else:
                     next_token, next_k_tokens, next_k_probs, next_prob = job.receive_logits(
                         token_logits,
                     )
-                    eos, sampled_token, rq = job.receive_sample(
-                        token_logits,
-                        next_token,
-                        next_k_tokens,
-                        next_k_probs,
-                        next_prob,
-                        results,
+                fast_receive_t = time.perf_counter() if (_vp and fast_accept) else 0.0
+                eos, sampled_token, rq = job.receive_sample(
+                    token_logits,
+                    next_token,
+                    next_k_tokens,
+                    next_k_probs,
+                    next_prob,
+                    results,
+                )
+                if _vp and fast_accept:
+                    fast_receive_ms += (time.perf_counter() - fast_receive_t) * 1000.0
+
+                # A banned-string match inside receive_sample just rewound the job, resetting cache pages and
+                # rolling back or replacing any recurrent state. The remaining logit positions extend a
+                # sequence that no longer exists, so abandon them; everything is already consistent, and the
+                # usual rejection rollback and state normalization must not run on top of the rewind.
+                if job.checkpoint_rewound:
+                    job.checkpoint_rewound = False
+                    rewound_jobs.add(id(job))
+                    if draft_tokens is not None:
+                        job.rejected_draft_tokens += batch_logits.shape[1] - 1 - i
+                        rejected = -1
+                    break
+
+                # Requeue. Requeueing is only supported for single-sequence jobs because the replacement job uses the
+                # full sequence generated so far as its next prompt. Unconsumed draft positions must be rejected here
+                # so the recurrent state and page positions match the accepted sequence before the requeue stash.
+                if len(job.sequences) == 1 and rq:
+                    if draft_tokens is not None:
+                        rejected = reject_remainder(job, j, i, batch_states)
+                    requeuing_jobs.append(job)
+                    break
+
+                # EOS. Stop sampling this job immediately once a stop condition, filter condition or max token limit
+                # produces an EOS event.
+                if eos:
+                    completed_jobs.append(job)
+                    break
+
+                # Continue sampling from logit batch as long as result matches draft, unless hitting checkpoint mark.
+                # For speculative decoding, consume additional logits only while the sampled target token matches
+                # the draft token. A recurrent checkpoint boundary also stops draft acceptance so state can be
+                # stashed at an exact page boundary.
+                if draft_tokens is not None and i < batch_logits.shape[1] - 1:
+                    cp_boundary = batch_states is not None and job.is_checkpoint_boundary()
+                    force_reject = self.mtp_draft and self.draft_model.caps.get("mtp_force_reject", False)
+                    draft_mismatch = (
+                        int(draft_tokens_fast[i].item()) != int(sampled_token.item())
+                        if fast_accept else
+                        draft_tokens[j, i].item() != sampled_token.item()
                     )
-
-                    # Requeue. Requeueing is only supported for single-sequence jobs because the replacement job
-                    # uses the full sequence generated so far as its next prompt. Unconsumed draft positions must
-                    # be rejected here so the recurrent state and page positions match the accepted sequence
-                    # before the requeue stash.
-                    if len(job.sequences) == 1 and rq:
-                        if draft_tokens is not None:
-                            rejected = reject_remainder(job, j, i, batch_states)
-                        requeuing_jobs.append(job)
+                    if draft_mismatch or cp_boundary or force_reject:
+                        rejected = reject_remainder(job, j, i, batch_states)
+                        trace_rejected = rejected
+                        if draft_mismatch:
+                            trace_reject_reason = "mismatch"
+                        elif cp_boundary:
+                            trace_reject_reason = "checkpoint"
+                        elif force_reject:
+                            trace_reject_reason = "force"
+                        fast_rewind_t = time.perf_counter() if (_vp and fast_accept) else 0.0
+                        self.rewind_target_model(rejected)
+                        if _vp and fast_accept:
+                            self.mtp_verify_profile.setdefault("verify_fast_rewind_target", []).append(
+                                (time.perf_counter() - fast_rewind_t) * 1000.0)
+                        if self.mtp_draft:
+                            fast_rewind_t = time.perf_counter() if (_vp and fast_accept) else 0.0
+                            self.rewind_mtp_draft_model(rejected)
+                            if _vp and fast_accept:
+                                self.mtp_verify_profile.setdefault("verify_fast_rewind_draft", []).append(
+                                    (time.perf_counter() - fast_rewind_t) * 1000.0)
                         break
 
-                    # EOS. Stop sampling this job immediately once a stop condition, filter condition or max
-                    # token limit produces an EOS event.
-                    if eos:
-                        completed_jobs.append(job)
-                        break
+                    # Accept draft token
+                    else:
+                        job.accepted_draft_tokens += 1
+                        accepted_length += 1
+                        if _vp_verify:
+                            self.mtp_verify_accept_pos[i + 1] = self.mtp_verify_accept_pos.get(i + 1, 0) + 1
 
-                    # A banned-string match inside receive_sample just rewound the job, resetting cache pages and
-                    # rolling back or replacing any recurrent state. The remaining logit positions extend a
-                    # sequence that no longer exists, so abandon them; everything is already consistent, and the
-                    # usual rejection rollback and state normalization must not run on top of the rewind.
-                    if job.checkpoint_rewound:
-                        job.checkpoint_rewound = False
-                        rewound_jobs.add(id(job))
-                        if draft_tokens is not None:
-                            job.rejected_draft_tokens += batch_logits.shape[1] - 1 - i
-                            rejected = -1
-                        break
+                        # Advance filters
+                        for f in job.filters:
+                            if not f.is_active: continue
+                            if f.use_background_worker():
+                                job.filter_futures.append(self.filter_pool.submit(f.get_next_logit_mask))
+                            else:
+                                job.logit_masks.append(f.get_next_logit_mask())
+                                job.filter_futures.append(None)
 
-                    # Continue sampling from logit batch as long as result matches draft, unless hitting
-                    # checkpoint mark. For speculative decoding, consume additional logits only while the
-                    # sampled target token matches the draft token. A recurrent checkpoint boundary also stops
-                    # draft acceptance so state can be stashed at an exact page boundary.
-                    if draft_tokens is not None and i < batch_logits.shape[1] - 1:
-                        cp_boundary = batch_states is not None and job.is_checkpoint_boundary()
-                        if draft_tokens[j, i].item() != sampled_token.item() or cp_boundary:
-                            rejected = reject_remainder(job, j, i, batch_states)
-                            break
+                        # Update masks and past IDs
+                        job.prepare_logit_mask()
+                        job.prepare_sampling_past_ids()
 
-                        # Accept draft token
-                        else:
-                            job.accepted_draft_tokens += 1
-                            accepted_length += 1
+            if _vp and fast_accept:
+                self.mtp_verify_profile.setdefault("verify_fast_sample_transfer", []).append(
+                    fast_sample_ms)
+                self.mtp_verify_profile.setdefault("verify_fast_receive_sample", []).append(
+                    fast_receive_ms)
+                self.mtp_verify_profile.setdefault("verify_fast_accept_loop", []).append(
+                    (time.perf_counter() - fast_loop_t) * 1000.0)
 
-                            # Advance filters
-                            for f in job.filters:
-                                if not f.is_active: continue
-                                if f.use_background_worker():
-                                    job.filter_futures.append(self.filter_pool.submit(f.get_next_logit_mask))
-                                else:
-                                    job.logit_masks.append(f.get_next_logit_mask())
-                                    job.filter_futures.append(None)
+            # Make sure outgoing state is valid if entire draft was accepted
+            if batch_states and draft_tokens is not None and rejected == 0:
+                batch_states[j].rewind(0)
 
-                            # Update masks and past IDs
-                            job.prepare_logit_mask()
-                            job.prepare_sampling_past_ids()
+            # Track the moving average of accepted draft tokens. Skip abandoned windows (banned-string
+            # rewind); checkpoint-boundary truncations are rare enough to count as ordinary rejections.
+            if draft_tokens is not None and rejected != -1:
+                if self.dynamic_draft:
+                    job.update_draft_ema(
+                        accepted_length - 1,
+                        draft_tokens.shape[-1],
+                        self.dynamic_draft_alpha_up,
+                        self.dynamic_draft_alpha_down,
+                    )
+                if self.record_draft_stats:
+                    job.draft_stats.append((
+                        job.new_tokens,
+                        draft_tokens.shape[-1],
+                        accepted_length - 1,
+                        job.draft_ema,
+                    ))
 
-                # Make sure outgoing state is valid if entire draft was accepted
-                if batch_states and draft_tokens is not None and rejected == 0:
-                    batch_states[j].rewind(0)
-
-                # Track the moving average of accepted draft tokens. Skip abandoned windows (banned-string
-                # rewind); checkpoint-boundary truncations are rare enough to count as ordinary rejections.
-                if draft_tokens is not None and rejected != -1:
-                    if self.dynamic_draft:
-                        job.update_draft_ema(
-                            accepted_length - 1,
-                            draft_tokens.shape[-1],
-                            self.dynamic_draft_alpha_up,
-                            self.dynamic_draft_alpha_down,
-                        )
-                    if self.record_draft_stats:
-                        job.draft_stats.append((
-                            job.new_tokens,
-                            draft_tokens.shape[-1],
-                            accepted_length - 1,
-                            job.draft_ema,
-                        ))
-
-                accepted_lengths.append(accepted_length)
-                j += 1
+            accepted_lengths.append(accepted_length)
+            if _vp_verify:
+                _sf_trace_print(
+                    "post_accept",
+                    window = trace_window,
+                    accepted = accepted_length,
+                    rejected = trace_rejected,
+                    reason = trace_reject_reason,
+                )
+                self.mtp_sf_trace_windows += 1
+            j += 1
+        _vp_end("verify_sample_accept", _vp_t)
+        _vp_t = _vp_start() if _vp else 0.0      # verify_draft_hidden_update region
 
         # Accept new target_hidden if DFlash. DFlash draft models can update their cache from target-model hidden
         # states for the tokens accepted above, keeping draft and target cache layouts aligned.
@@ -1065,13 +1917,17 @@ class Generator:
                             "cache": self.draft_cache,
                             "cache_seqlens": p_cache_seqlens[a_idx:b_idx] + 1,
                             "target_hidden": target_hidden[a_idx:b_idx, :accepted_length - 1, :],
+                            "disable_decode_segment_graph": True,
                         },
                     )
 
                 # The next unprocessed token is paired with the preceding target hidden state.
-                job.mtp_last_hidden = target_hidden[
-                    a_idx:b_idx, accepted_length - 1:accepted_length, :
-                ].clone()
+                job.mtp_last_hidden = self.capture_mtp_target_hidden(
+                    job,
+                    target_hidden[a_idx:b_idx, accepted_length - 1:accepted_length, :],
+                )
+        _vp_end("verify_draft_hidden_update", _vp_t)
+        _vp_t = _vp_start() if _vp else 0.0      # verify_completion_cleanup region
 
         # Release pages for completed jobs. Finished and requeued jobs no longer need their active page references.
         # Requeued recurrent jobs may stash the last checkpoint first so the next queued job can resume from cached
@@ -1092,6 +1948,7 @@ class Generator:
         # Defrag. Physical page indices can only be compacted when no active block tables are using them.
         if num_jobs and not self.num_remaining_jobs():
             self.pagetable.defrag()
+        _vp_end("verify_completion_cleanup", _vp_t)
 
 
     def iterate_start_jobs(self, results: list):

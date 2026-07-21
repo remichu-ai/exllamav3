@@ -1,6 +1,7 @@
 import torch
 import torch.distributed as dist
 import time
+import os
 import numpy as np
 from .model_tp_cuda import (
     cuda_host_register,
@@ -66,11 +67,16 @@ class TPBackendNCCL:
 
         log_tp(device, f"NCCL init: world_size {self.world_size}, rank {self.rank}, device {device}, init_method {init_method}")
         print(f" -- NCCL init: world_size {self.world_size}, rank {self.rank}, device {device}, init_method {init_method}")
+        # device_id is passed explicitly (as a torch.device) so torch.distributed does not
+        # fall back to inferring the barrier/all-reduce device from the current context,
+        # which otherwise prints a UserWarning on every dist.barrier() (called per-forward
+        # by fwd_barrier()). self.device is the integer CUDA index for this worker.
         dist.init_process_group(
             "nccl",
             rank = self.rank,
             world_size = self.world_size,
             init_method = init_method,
+            device_id = torch.device(device),
         )
         self.mp_warmup_nccl(device)
         self.fallback = TPBackendNative(
@@ -82,6 +88,18 @@ class TPBackendNCCL:
             uuid,
             shbuf_size
         )
+
+        # Env-gated collective profiling (off by default). Enabled by EXL_TP_PROFILE=1.
+        self.profile = os.environ.get("EXL_TP_PROFILE") == "1"
+        self.ar_count = 0
+        self.bar_count = 0
+        self.ar_events = []
+        self.bar_events = []
+        self.ar_bytes = 0
+        self.profile_on = False
+        self.ar_dtype = None
+        self.ar_shape = None
+        self.ar_records = []
 
 
     def mp_warmup_nccl(self, device):
@@ -107,23 +125,56 @@ class TPBackendNCCL:
 
 
     def fwd_barrier(self):
+        if self.profile and self.profile_on:
+            s = torch.cuda.Event(enable_timing = True)
+            e = torch.cuda.Event(enable_timing = True)
+            s.record()
         dist.barrier()
+        if self.profile and self.profile_on:
+            e.record()
+            self.bar_count += 1
+            self.bar_events.append((s, e))
 
 
     def broadcast(self, tensor: torch.Tensor, src_device: int):
-        self.fallback.broadcast(tensor, src_device)
-        # src_rank = self.active_devices.index(src_device)
-        # dist.broadcast(tensor, src = src_rank)
-
-
-    def all_reduce(self, tensor: torch.Tensor, contribution: bool = True):
-        if tensor.dtype == torch.float32:
-            temp = tensor.to(torch.bfloat16)
-            dist.all_reduce(temp, async_op = False)
-            temp = temp.to(torch.float32)
-            tensor.copy_(temp)
+        if tensor.is_cuda and os.environ.get("EXL_TP_BCAST_NATIVE") != "1":
+            src_rank = self.active_devices.index(src_device)
+            dist.broadcast(tensor, src = src_rank)
         else:
-            dist.all_reduce(tensor, async_op = False)
+            self.fallback.broadcast(tensor, src_device)
+
+
+    def _all_reduce_nccl(self, tensor: torch.Tensor, group = None):
+        if tensor.dtype == torch.float32:
+            if os.environ.get("EXL_TP_AR_NATIVE_F32") == "1":
+                # Diagnostic: let NCCL reduce float32 natively (no bf16 round-trip)
+                dist.all_reduce(tensor, async_op = False, group = group)
+            else:
+                temp = tensor.to(torch.bfloat16)
+                dist.all_reduce(temp, async_op = False, group = group)
+                temp = temp.to(torch.float32)
+                tensor.copy_(temp)
+        else:
+            dist.all_reduce(tensor, async_op = False, group = group)
+
+    def all_reduce(self, tensor: torch.Tensor, contribution: bool = True, tag: str | None = None, group = None):
+        if self.profile and self.profile_on:
+            s = torch.cuda.Event(enable_timing = True)
+            e = torch.cuda.Event(enable_timing = True)
+            shape = tuple(tensor.shape)
+            dtype = str(tensor.dtype)
+            nbytes = tensor.nelement() * tensor.element_size()
+            s.record()
+            self.ar_count += 1
+            self.ar_bytes += nbytes
+            if self.ar_dtype is None:
+                self.ar_dtype = dtype
+                self.ar_shape = shape
+        self._all_reduce_nccl(tensor, group = group)
+        if self.profile and self.profile_on:
+            e.record()
+            self.ar_events.append((s, e))
+            self.ar_records.append((s, e, tag or "unknown", shape, dtype, nbytes, contribution))
 
 
     def gather(
@@ -178,6 +229,199 @@ class TPBackendNCCL:
 
     def end_cpu_reduce_jobs(self):
         pass
+
+
+    def profile_reset(self):
+        self.ar_count = 0
+        self.bar_count = 0
+        self.ar_events = []
+        self.bar_events = []
+        self.ar_bytes = 0
+        self.ar_records = []
+        self.ar_dtype = None
+        self.ar_shape = None
+        self.profile_on = True
+
+
+    def profile_summary(self):
+        self.profile_on = False
+        torch.cuda.synchronize(self.device)
+        ar_ms = sum(s.elapsed_time(e) for s, e in self.ar_events) if self.ar_events else 0.0
+        bar_ms = sum(s.elapsed_time(e) for s, e in self.bar_events) if self.bar_events else 0.0
+        by_tag = {}
+        by_shape = {}
+        for s, e, tag, shape, dtype, nbytes, contribution in self.ar_records:
+            elapsed = s.elapsed_time(e)
+            tag_row = by_tag.setdefault(tag, {"count": 0, "ms": 0.0, "bytes": 0})
+            tag_row["count"] += 1
+            tag_row["ms"] += elapsed
+            tag_row["bytes"] += nbytes
+            shape_key = (dtype, shape, contribution)
+            shape_row = by_shape.setdefault(shape_key, {"count": 0, "ms": 0.0, "bytes": 0})
+            shape_row["count"] += 1
+            shape_row["ms"] += elapsed
+            shape_row["bytes"] += nbytes
+        return {
+            "ar_count": self.ar_count,
+            "bar_count": self.bar_count,
+            "ar_ms": ar_ms,
+            "bar_ms": bar_ms,
+            "ar_bytes": self.ar_bytes,
+            "ar_dtype": self.ar_dtype,
+            "ar_shape": self.ar_shape,
+            "ar_by_tag": [
+                {"tag": tag, **row}
+                for tag, row in sorted(by_tag.items())
+            ],
+            "ar_by_shape": [
+                {"dtype": dtype, "shape": shape, "contribution": contribution, **row}
+                for (dtype, shape, contribution), row in sorted(by_shape.items(), key = lambda kv: (kv[0][0], kv[0][1], kv[0][2]))
+            ],
+        }
+
+
+class TPBackendB12XOneshot(TPBackendNCCL):
+
+    def __init__(
+        self,
+        device: int,
+        active_devices: list[int],
+        output_device: int,
+        init_method: str,
+        master: bool,
+        uuid: str,
+        shbuf_size: int = SHBUF_SIZE,
+    ):
+        """
+        NCCL process-group backend with b12x PCIe one-shot all-reduce for global CUDA reductions.
+
+        Broadcast/gather and subgroup reductions still use the existing NCCL/native paths. This backend targets
+        decode-shaped TP reductions where the per-call latency of many small global all-reduces dominates.
+        """
+        self._b12x_pool = None
+        self._b12x_temps = {}
+        self._b12x_fallback_logged = False
+        super().__init__(device, active_devices, output_device, init_method, master, uuid, shbuf_size)
+        if device < 0:
+            return
+
+        try:
+            from b12x.distributed.pcie_oneshot import PCIeOneshotAllReducePool
+        except ImportError as exc:
+            raise RuntimeError(
+                "tp_backend='b12x_oneshot' requires b12x on PYTHONPATH "
+                "(expected /mnt/nvme2n1/gallama2/minimaxm3/b12x in this GLM workspace)"
+            ) from exc
+
+        max_input_bytes = int(os.environ.get("EXL_TP_B12X_ONESHOT_MAX_INPUT_BYTES", str(1 << 20)))
+        single_channel = os.environ.get("EXL_TP_B12X_ONESHOT_SINGLE_CHANNEL", "1").strip().lower() not in (
+            "", "0", "false", "no", "off"
+        )
+        device_obj = torch.device("cuda", device)
+        print(
+            f" -- b12x one-shot init, device {device}, max_input_bytes {max_input_bytes}, "
+            f"single_channel {single_channel}"
+        )
+        self._b12x_pool = PCIeOneshotAllReducePool.from_process_group(
+            process_group = dist.group.WORLD,
+            device = device_obj,
+            max_input_bytes = max_input_bytes,
+            max_size = max_input_bytes,
+            single_channel = single_channel,
+        )
+        # Allocate the default channel eagerly, matching the standalone probe and avoiding first-forward setup cost.
+        self._b12x_pool.for_stream()
+        print(f" -- Finished b12x one-shot init, device {device}")
+
+
+    def close(self):
+        if self.device < 0:
+            log_tp(self.device, f"b12x one-shot close: skip CPU process")
+            return
+
+        dist.barrier()
+        if self._b12x_pool is not None:
+            self._b12x_pool.close()
+            self._b12x_pool = None
+        self.fallback.close()
+        dist.destroy_process_group()
+
+
+    def _get_b12x_temp(self, tensor: torch.Tensor):
+        stream = torch.cuda.current_stream(tensor.device)
+        stream_key = int(stream.cuda_stream)
+        key = (tuple(tensor.shape), tensor.dtype, stream_key)
+        temp = self._b12x_temps.get(key)
+        if temp is None or temp.shape != tensor.shape or temp.dtype != tensor.dtype or temp.device != tensor.device:
+            temp = torch.empty_like(tensor)
+            self._b12x_temps[key] = temp
+        return temp
+
+
+    def _log_b12x_fallback_once(self, reason: str):
+        if self._b12x_fallback_logged or os.environ.get("EXL_TP_B12X_ONESHOT_FALLBACK_LOG") != "1":
+            return
+        self._b12x_fallback_logged = True
+        print(f" -- b12x one-shot fallback to NCCL on device {self.device}: {reason}", flush = True)
+
+
+    @staticmethod
+    def _b12x_fused_wire_enabled(tensor: torch.Tensor) -> bool:
+        if os.environ.get("EXL_TP_B12X_F32_BF16_FUSED") != "1":
+            return False
+        min_rows = max(1, int(os.environ.get("EXL_TP_B12X_F32_BF16_FUSED_MIN_ROWS", "1")))
+        rows = tensor.numel() // tensor.shape[-1] if tensor.ndim and tensor.shape[-1] else 1
+        return rows >= min_rows
+
+
+    def _all_reduce_b12x(self, tensor: torch.Tensor):
+        if tensor.dtype == torch.float32 and os.environ.get("EXL_TP_AR_NATIVE_F32") != "1":
+            # Preserve TPBackendNCCL's default f32 semantics: reduce as bf16, then copy back to f32.
+            if (
+                self._b12x_fused_wire_enabled(tensor)
+                and hasattr(self._b12x_pool, "all_reduce_f32_bf16")
+            ):
+                self._b12x_pool.all_reduce_f32_bf16(tensor, out = tensor)
+            else:
+                temp_in = tensor.to(torch.bfloat16)
+                temp_out = self._get_b12x_temp(temp_in)
+                self._b12x_pool.all_reduce(temp_in, out = temp_out)
+                tensor.copy_(temp_out)
+        else:
+            temp_out = self._get_b12x_temp(tensor)
+            self._b12x_pool.all_reduce(tensor, out = temp_out)
+            tensor.copy_(temp_out)
+
+
+    def all_reduce(self, tensor: torch.Tensor, contribution: bool = True, tag: str | None = None, group = None):
+        if self.profile and self.profile_on:
+            s = torch.cuda.Event(enable_timing = True)
+            e = torch.cuda.Event(enable_timing = True)
+            shape = tuple(tensor.shape)
+            dtype = str(tensor.dtype)
+            nbytes = tensor.nelement() * tensor.element_size()
+            s.record()
+            self.ar_count += 1
+            self.ar_bytes += nbytes
+            if self.ar_dtype is None:
+                self.ar_dtype = dtype
+                self.ar_shape = shape
+        try:
+            if group is not None:
+                self._all_reduce_nccl(tensor, group = group)
+            elif not tensor.is_cuda:
+                self._all_reduce_nccl(tensor, group = group)
+            else:
+                try:
+                    self._all_reduce_b12x(tensor)
+                except ValueError as exc:
+                    self._log_b12x_fallback_once(str(exc))
+                    self._all_reduce_nccl(tensor, group = group)
+        finally:
+            if self.profile and self.profile_on:
+                e.record()
+                self.ar_events.append((s, e))
+                self.ar_records.append((s, e, tag or "unknown", shape, dtype, nbytes, contribution))
 
 
 class TPBackendNative:
@@ -417,7 +661,9 @@ class TPBackendNative:
             )
 
 
-    def all_reduce(self, tensor: torch.Tensor, contribution: bool = True):
+    def all_reduce(self, tensor: torch.Tensor, contribution: bool = True, tag: str | None = None, group = None):
+        # Native shared-memory reduction always spans the full active device set; per-pair NCCL
+        # sub-groups are not supported here. group is accepted for API parity and ignored.
         # if tensor.numel() * 2 < MAX_CPU_REDUCE:
         ext.pg_all_reduce_cpu(
             self.ptr_g,

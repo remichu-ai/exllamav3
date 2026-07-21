@@ -1,15 +1,55 @@
 import torch
 from .common import AttnArgs, AttnFn, get_non_causal_span_arglist
 
-# flash-attn 2 is an optional dependency; when absent (or broken), these backends decline every
-# call and the built-in Triton kernels serve instead
 try:
-    from flash_attn import flash_attn_func, flash_attn_with_kvcache, flash_attn_varlen_func
+    from flash_attn import (
+        flash_attn_func,
+        flash_attn_varlen_func,
+        flash_attn_with_kvcache,
+    )
+
     has_fa2 = True
 except (ModuleNotFoundError, ImportError):
     has_fa2 = False
 
 def fn_flash_attn_with_kvcache(args: AttnArgs) -> torch.Tensor | None:
+    if (
+        not has_fa2 or
+        args.sinks is not None or
+        args.is_varlen() or
+        not args.has_kv_cache() or
+        args.dim > 256
+    ):
+        return None
+
+    if not args.non_causal_spans:
+        return flash_attn_with_kvcache(
+            q = args.q,
+            k = args.k,
+            v = args.v,
+            k_cache = args.k_cache,
+            v_cache = args.v_cache,
+            block_table = args.block_table,
+            cache_seqlens = args.cache_seqlens,
+            causal = args.causal,
+            softmax_scale = args.sm_scale,
+            window_size = args.get_window_size(),
+            softcap = args.softcap
+        )
+    else:
+        arglist = get_non_causal_span_arglist(args)
+        o = [flash_attn_with_kvcache(**a) for a in arglist]
+        return torch.cat(o, dim = 1)
+
+
+def fn_flash_attn_with_kvcache_fused(args: AttnArgs) -> torch.Tensor | None:
+    """
+    Fused decode attention — Q/K/V already projected from hidden state, immediately
+    consumed by flash_attn_with_kvcache.  Structurally identical to the non-fused
+    version but serves as a marker for the fused decode path and is designed to be
+    replaced with a single CUDA kernel that keeps Q in registers across the
+    matmul+​attention boundary (Option C).
+    """
     if (
         not has_fa2 or
         args.sinks is not None or

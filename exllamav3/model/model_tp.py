@@ -3,7 +3,7 @@ import multiprocessing
 from multiprocessing import Process, Pipe
 from multiprocessing.reduction import ForkingPickler
 from ..util import find_free_port
-from .model_tp_alloc import TPAllocator
+from .model_tp_alloc import TPAllocator, apply_tp_placement_overrides, detect_moe_pairs
 import os
 from typing import Callable
 from ..util.memory import touch_device_measure_vram
@@ -11,12 +11,49 @@ from ..util.progress import ProgressBar
 from .config import Config
 from ..util.misc import Cleanupper
 from .model_tp_fn import *
+from .model_tp_fn import _import_result
 import uuid
 from ..util import log_tp, global_t0
 from ..tokenizer.mm_embedding import send_embeddings
 
 cleanupper = Cleanupper()
 DISPATCH_TIMEOUT = 20
+
+
+def _debug_cuda_tensor_paths(obj, path="root", seen=None):
+    if seen is None:
+        seen = set()
+    obj_id = id(obj)
+    if obj_id in seen:
+        return []
+    seen.add(obj_id)
+    if isinstance(obj, torch.Tensor):
+        if obj.is_cuda:
+            return [f"{path}: shape={tuple(obj.shape)} dtype={obj.dtype} device={obj.device}"]
+        return []
+    if isinstance(obj, dict):
+        out = []
+        for key, value in obj.items():
+            out.extend(_debug_cuda_tensor_paths(value, f"{path}.{key!r}", seen))
+        return out
+    if isinstance(obj, (list, tuple)):
+        out = []
+        for idx, value in enumerate(obj):
+            out.extend(_debug_cuda_tensor_paths(value, f"{path}[{idx}]", seen))
+        return out
+    return []
+
+
+def _maybe_log_cuda_tensor_payload(fn, args):
+    if os.environ.get("EXL_TP_DEBUG_CUDA_IPC") != "1":
+        return
+    paths = _debug_cuda_tensor_paths(args, "args")
+    if paths:
+        print(f"[tp-debug] CUDA tensors in dispatch payload for {getattr(fn, '__name__', fn)}:", flush=True)
+        for line in paths[:64]:
+            print(f"[tp-debug]   {line}", flush=True)
+        if len(paths) > 64:
+            print(f"[tp-debug]   ... {len(paths) - 64} more", flush=True)
 
 class Model_TPMixin:
 
@@ -28,6 +65,11 @@ class Model_TPMixin:
         self.tp_output_device = None
         self.tp_producer = None
         self.tp_backend = None
+        # pseudo_output=True (default, validated fast path): the segment output device runs in-process as a
+        # PseudoParentConn. pseudo_output=False: the output device is a real spawned worker whose CUDA result
+        # tensors come back over a dedicated return channel. Multiple concurrent TP segments require the latter.
+        self.pseudo_output = True
+        self.return_consumers: dict = {}
         # Devices whose per-forward None acks are still in flight (see forward_tp), and a strong
         # reference to the dispatched args for that pass: pickling CPU tensors (e.g. exported
         # recurrent-state handles) moves their storages into torch shared-memory segments that
@@ -36,22 +78,25 @@ class Model_TPMixin:
         self.tp_pending_acks = []
         self.tp_pending_refs = None
 
-    def create_tp_context(self, tp_backend: str):
+    def create_tp_context(self, tp_backend: str, pseudo_output: bool = True):
         """
         Create the tensor-parallel worker context.
 
         TP runs one Python process per participating CUDA device so each worker can own its CUDA context, loaded
-        module shards and cache tensors independently. The selected output device is represented in the parent
-        process by pseudo pipe/process objects, while the remaining devices are spawned with multiprocessing Pipes
-        for command dispatch. A final CPU worker slot uses device -1 for backend helper work such as native
-        CPU-based reductions. All workers receive the same backend description and shared-memory producer metadata,
-        allowing large tensors and collectives to move through shared memory instead of being pickled over pipes.
+        module shards and cache tensors independently. A final CPU worker slot uses device -1 for backend helper
+        work such as native CPU-based reductions. All workers receive the same backend description and
+        shared-memory producer metadata, allowing large tensors and collectives to move through shared memory
+        instead of being pickled over pipes.
 
-        The output device is the TP "master" for this process: it runs synchronously in the main process through
-        PseudoParentConn instead of in a spawned worker. _load_tp() keeps that device last in active_devices so
-        fan-out dispatch reaches spawned workers before invoking the blocking pseudo-worker path.
+        The output device is the TP "master". When ``pseudo_output`` is True (the validated single-TP fast path)
+        it runs synchronously in the main process through PseudoParentConn; _load_tp() keeps that device last in
+        active_devices so fan-out dispatch reaches spawned workers before invoking the blocking pseudo-worker.
+        When ``pseudo_output`` is False the output device is a real spawned worker process, and its CUDA result
+        tensors return to the main process over a dedicated shared-memory return channel. This is what allows
+        multiple disjoint TP segments to coexist: the main process then holds no process-group rank at all.
         """
         log_tp(None, "Creating TP context")
+        self.pseudo_output = pseudo_output
 
         # Must use spawn method to avoid CUDA errors. Docs say this should always be set by __main__ but seems
         # to work okay here
@@ -63,8 +108,9 @@ class Model_TPMixin:
         master_addr = os.environ.get("EXLLAMA_MASTER_ADDR", "127.0.0.1")
         master_port = os.environ.get("EXLLAMA_MASTER_PORT", find_free_port())
         match tp_backend:
-            case "nccl":
-                # Master address and port for the process group
+            case "nccl" | "b12x_oneshot":
+                # Master address and port for the process group. The b12x one-shot backend still uses an NCCL
+                # process group for rank setup, IPC metadata exchange, broadcast/gather, and subgroup fallbacks.
                 backend_args = {
                     "type": tp_backend,
                     "init_method": f"tcp://{master_addr}:{master_port}",
@@ -87,11 +133,16 @@ class Model_TPMixin:
         self.mp_children: list = [None] * (num_devices + 1)
         self.mp_parent_conn: list = [None] * (num_devices + 1)
         self.mp_child_conn: list = [None] * (num_devices + 1)
-        self.tp_producer = SMProducer(buffer_size = 64 * 1024**2)
+        # Transfer arena for dispatching per-forward inputs (token embeddings / boundary hidden states) to workers.
+        # Sized for long-context prefill: a 4096-token bf16 boundary hidden ([4096, ~6144]) is ~50 MB, so 64 MB
+        # overflowed and triggered the CUDA-IPC share_memory_() fallback (blocked by pidfd_getfd in this env).
+        self.tp_producer = SMProducer(buffer_size = 256 * 1024**2)
+        self.return_consumers = {}
 
         for rank, device in enumerate(self.active_devices + [-1]):
             log_tp(None, f"Spawning child process: {device}")
-            if self.tp_output_device == device:
+            if self.tp_output_device == device and self.pseudo_output:
+                # Pseudo-worker fast path: output device runs synchronously in the main process.
                 self.mp_parent_conn[device] = PseudoParentConn(
                     device,
                     self.active_devices,
@@ -103,6 +154,7 @@ class Model_TPMixin:
                 self.mp_child_conn[device] = PseudoChildConn()
                 self.mp_children[device] = PseudoChild()
             else:
+                # Real spawned worker: all non-output devices, plus the output device when pseudo_output=False.
                 self.mp_parent_conn[device], self.mp_child_conn[device] = Pipe()
                 self.mp_children[device] = Process(
                     target = mp_model_worker, args = (
@@ -117,6 +169,19 @@ class Model_TPMixin:
                 )
                 self.mp_children[device].start()
 
+        # When the output device is a real worker, wait for it to publish its return-channel arena, then open the
+        # matching consumer. This is a one-time per-segment handshake that also waits for the worker to finish
+        # process-group initialization before any dispatch begins.
+        if not self.pseudo_output:
+            log_tp(self.tp_output_device, "Waiting for output worker return_init")
+            msg = self.mp_parent_conn[self.tp_output_device].recv()
+            assert isinstance(msg, tuple) and len(msg) == 2 and msg[0] == "return_init", \
+                f"Expected ('return_init', export) from output worker, got {msg!r}"
+            self.return_consumers[self.tp_output_device] = SMConsumer(
+                msg[1], device = self.tp_output_device, pin_memory = True
+            )
+            log_tp(self.tp_output_device, "Return consumer ready")
+
         # Install exit hook to avoid child processes hanging if main process exits before unloading model
         cleanupper.register_atexit(self.destroy_tp_context)
 
@@ -127,7 +192,13 @@ class Model_TPMixin:
         """
         Destroy child processes (when unloading TP model or atexit)
         """
+        # Idempotent: an atexit/weakref hook can fire after the segmented loader has already cleared the
+        # singleton (tp_output_device=None, empty mp_*). In that state there is nothing to tear down.
+        if not self.mp_parent_conn or self.tp_output_device is None:
+            return
         log_tp(None, "Destroying TP context")
+        pseudo = self.pseudo_output
+        output_dev = self.tp_output_device
 
         # Collect any deferred forward acks so quit commands aren't interleaved with stale results
         try:
@@ -135,10 +206,13 @@ class Model_TPMixin:
         except Exception:
             log_tp(None, "Exception draining deferred acks during destroy")
 
-        # Destroy process group in child processes
+        # Send quit to all real spawned workers. Only the in-process pseudo output worker (pseudo_output=True)
+        # is skipped here, because it is torn down directly below.
         for device, (parent_conn, child) in \
                 zip(list(range(len(self.mp_parent_conn))) + [-1], zip(self.mp_parent_conn, self.mp_children)):
-            if device == self.tp_output_device or child is None:
+            if child is None:
+                continue
+            if pseudo and device == output_dev:
                 continue
             if child.is_alive():
                 try:
@@ -148,13 +222,16 @@ class Model_TPMixin:
                     log_tp(device, f"Exception while closing backend, device {device}")
                     pass
 
-        # Destroy process group in main process. Called last since it blocks the main process
-        self.mp_parent_conn[self.tp_output_device].quit()
+        # Tear down the in-process pseudo output worker last (it blocks the main process). Only when pseudo_output.
+        if pseudo and output_dev is not None and self.mp_parent_conn[output_dev] is not None:
+            self.mp_parent_conn[output_dev].quit()
 
         # Join child processes (terminate if hung), close connections
         for device, (parent_conn, child_conn, child) in \
             enumerate(zip(self.mp_parent_conn, self.mp_child_conn, self.mp_children)):
-            if device == self.tp_output_device or child is None:
+            if child is None:
+                continue
+            if pseudo and device == output_dev:
                 continue
             log_tp(None, f"Attempting to destroy child, device {device}")
             child.join(timeout = 2)
@@ -169,6 +246,11 @@ class Model_TPMixin:
         self.mp_parent_conn = []
         self.mp_child_conn = []
 
+        # Close the return consumer owned by a real output worker (only exists when not pseudo_output).
+        rc = self.return_consumers.pop(output_dev, None)
+        if rc is not None:
+            rc.close()
+
         self.tp_producer.close()
         self.tp_producer = None
 
@@ -176,6 +258,17 @@ class Model_TPMixin:
         cleanupper.unregister_atexit(self.destroy_tp_context)
         log_tp(None, "Destroyed TP context")
 
+
+    def _recv_output_result(self, device, msg):
+        """
+        Reconstruct a result that arrived from the real spawned output worker over its return channel.
+
+        ``msg`` is the ("result", descriptor) tuple sent by mp_model_worker. CUDA tensors are materialized onto
+        the segment output device via the segment's return SMConsumer.
+        """
+        assert isinstance(msg, tuple) and len(msg) == 2 and msg[0] == "result", \
+            f"Expected ('result', descriptor) from output worker, got {msg!r}"
+        return _import_result(self.return_consumers[device], msg[1])
 
     def tp_drain_acks(self):
         """
@@ -200,6 +293,7 @@ class Model_TPMixin:
         """
         self.tp_drain_acks()
         conn = self.mp_parent_conn[device]
+        _maybe_log_cuda_tensor_payload(fn, args)
         conn.send((fn, args))
         if conn.poll(DISPATCH_TIMEOUT):
             result = conn.recv()
@@ -207,6 +301,9 @@ class Model_TPMixin:
             raise TimeoutError("Timed out waiting for worker")
         if isinstance(result, Exception):
             raise result
+        # A real spawned output worker routes CUDA result tensors back through the return arena.
+        if device == self.tp_output_device and not self.pseudo_output:
+            return self._recv_output_result(device, result)
         return result
 
 
@@ -216,6 +313,7 @@ class Model_TPMixin:
         """
         self.tp_drain_acks()
         conn = self.mp_parent_conn[device]
+        _maybe_log_cuda_tensor_payload(fn, args)
         conn.send((fn, args))
 
 
@@ -230,6 +328,9 @@ class Model_TPMixin:
             raise TimeoutError("Timed out waiting for worker")
         if isinstance(result, Exception):
             raise result
+        # A real spawned output worker routes CUDA result tensors back through the return arena.
+        if device == self.tp_output_device and not self.pseudo_output:
+            return self._recv_output_result(device, result)
         return result
 
 
@@ -248,6 +349,7 @@ class Model_TPMixin:
             if dev_args is not None:
                 d_args = d_args + dev_args[idx]
             conn = self.mp_parent_conn[device]
+            _maybe_log_cuda_tensor_payload(fn, d_args)
             conn.send((fn, d_args))
 
 
@@ -419,6 +521,8 @@ class Model_TPMixin:
         tp_backend: str,
         verbose: bool,
         tp_options: dict,
+        close_stc: bool = True,
+        pseudo_output: bool = True,
     ):
         assert use_per_device is None or reserve_per_device is None
         if dev_limits is None: dev_limits = {}
@@ -428,15 +532,16 @@ class Model_TPMixin:
             tp_output_device = active_devices[0]
         self.tp_output_device = torch.device(tp_output_device).index
 
-        # Move output device to end of active device list. This device is the TP "master" running synchronously in
-        # the main process via PseudoParentConn, so keeping it last prevents fan-out helpers from blocking in the
-        # main process before child workers have received their commands.
+        # Move output device to end of active device list. This device is the TP "master": it runs synchronously
+        # in the main process via PseudoParentConn when pseudo_output=True, or is a real spawned worker when
+        # pseudo_output=False. Keeping it last keeps fan-out dispatch order deterministic so spawned workers
+        # receive commands before the (previously synchronous) output rank entered any collective.
         active_devices.remove(self.tp_output_device)
         active_devices.append(self.tp_output_device)
 
         # Create TP context
         self.active_devices = active_devices
-        self.create_tp_context(tp_backend)
+        self.create_tp_context(tp_backend, pseudo_output = pseudo_output)
 
         # Split model
         num_devices = max(self.active_devices) + 1
@@ -464,15 +569,26 @@ class Model_TPMixin:
         if verbose:
             allocator.print_split()
         self.plan = allocator.compile_tp_plan()
+        tp_placement_yaml = tp_options.get("placement_yaml") or os.environ.get("EXL_TP_PLACEMENT_YAML")
+        if tp_placement_yaml:
+            self.plan = apply_tp_placement_overrides(allocator, self.plan, tp_placement_yaml, active_devices)
+        moe_pair_groups = detect_moe_pairs(allocator, self.plan, active_devices)
+        if moe_pair_groups:
+            self.tp_worker_dispatch_wait_multi(
+                self.active_devices, mp_create_moe_pair_groups, (moe_pair_groups,)
+            )
         self.tp_worker_dispatch_wait_multi(self.active_devices, mp_set_plan, (self.plan, self.active_devices))
 
         # Distribution pipeline
         producer = SMProducer()
+        # The output device consumes the input producer locally (in-process) only when it is the pseudo-worker;
+        # a real spawned output worker (pseudo_output=False) is in a different process and must open the arena by
+        # export descriptor like every other worker.
         self.tp_worker_dispatch_wait_multi(
             self.active_devices,
             mp_set_consumer,
             (),
-            [(producer.export(),) if d != tp_output_device else (producer,) for d in active_devices]
+            [(producer,) if (d == tp_output_device and pseudo_output) else (producer.export(),) for d in active_devices]
         )
 
         # Begin loading modules
@@ -503,7 +619,7 @@ class Model_TPMixin:
                 progress.update(idx + 1)
 
             # Append final gather layer
-            if last_module.caps["logits_output"]:
+            if last_module.caps.get("logits_output"):
                 self.tp_worker_dispatch_wait_multi(self.active_devices, mp_model_append_gather, ())
 
             # Final callback, 100% loaded
@@ -514,7 +630,8 @@ class Model_TPMixin:
         self.tp_worker_dispatch_wait_multi(self.active_devices, mp_close_consumer, ())
         producer.close()
 
-        config.stc.close()
+        if close_stc:
+            config.stc.close()
         self.loaded_tp = True
 
         if 'yield' in locals():
@@ -530,10 +647,31 @@ class Model_TPMixin:
         cleanupper.unregister_atexit(self.destroy_tp_context)
 
 
+    def restore_tp_params(self, params: dict, reserve: dict):
+        # Read back state the forward pass wrote into the exported recurrent-state handles (the
+        # output device's pseudo worker runs in this process, so its mutations are visible), then
+        # restore the reserved originals. For the real-output-worker path the readback is a no-op
+        # (the handles were not mutated in this process), but restoring the reserved originals is
+        # still required so the caller sees the pre-dispatch params dict.
+        exported_rs = params.get("recurrent_states")
+        params.update(reserve)
+        if "recurrent_states" in reserve and exported_rs is not None:
+            for exp, orig in zip(exported_rs, reserve["recurrent_states"]):
+                if exp is not None and orig is not None and hasattr(orig, "tp_readback"):
+                    orig.tp_readback(exp)
+
+
     def prepare_inputs_for_tp(self, x: torch.Tensor, params: dict) -> torch.Tensor:
         self.tp_producer.clear()
-        # Use ID of Cache object as reference to avoid having to pickle it
         reserve = {}
+        # Device-local tensor cache entries are only valid in the process that
+        # created them. If an LS segment populated params["dev_cache"] before an
+        # LS->TP handoff, leaving it in the dispatch payload makes multiprocessing
+        # try to pickle nested CUDA tensors via CUDA IPC. Drop it for TP workers;
+        # they rebuild their own per-device cache as needed.
+        if "dev_cache" in params:
+            reserve["dev_cache"] = params.pop("dev_cache")
+        # Use ID of Cache object as reference to avoid having to pickle it
         if "cache" in params:
             params["cache"] = id(params["cache"])
         # Share memory of any additional CPU tensors. Everything tensor-shaped must go through
@@ -545,6 +683,7 @@ class Model_TPMixin:
             "cache_seqlens",
             "positions",
             "position_ids",
+            "_glm_dsa_topk",
             "recurrent_slots",
             "inv_freq",
         ]:
@@ -556,24 +695,21 @@ class Model_TPMixin:
         if p is not None:
             params["indexed_embeddings"] = send_embeddings(self.tp_producer, p)
 
+        # Multi-segment TP can carry GLM side-channel tensors (for example
+        # reused DSA top-k selections) across LS->TP boundaries. Avoid CUDA IPC
+        # pickling by routing any remaining tensor params through the shared
+        # producer as well.
+        for key, p in list(params.items()):
+            if isinstance(p, torch.Tensor):
+                reserve[key] = p
+                params[key] = self.tp_producer.send(p)
+
         p = params.get("recurrent_states")
         if p is not None:
             reserve["recurrent_states"] = params["recurrent_states"]
             params["recurrent_states"] = [(rs.tp_export() if rs is not None else None) for rs in p]
 
         return self.tp_producer.send(x), reserve
-
-
-    def restore_tp_params(self, params: dict, reserve: dict):
-        # Read back state the forward pass wrote into the exported recurrent-state handles (the
-        # output device's pseudo worker runs in this process, so its mutations are visible), then
-        # restore the reserved originals
-        exported_rs = params.get("recurrent_states")
-        params.update(reserve)
-        if "recurrent_states" in reserve and exported_rs is not None:
-            for exp, orig in zip(exported_rs, reserve["recurrent_states"]):
-                if exp is not None and orig is not None and hasattr(orig, "tp_readback"):
-                    orig.tp_readback(exp)
 
 
     def prefill_tp(
@@ -594,19 +730,29 @@ class Model_TPMixin:
         args = (x, params, last_kv_module_idx, True, None)
         msg = ForkingPickler.dumps((mp_model_forward, args))
         for device in self.active_devices:
-            if device == self.tp_output_device:
+            if self.pseudo_output and device == self.tp_output_device:
                 self.tp_worker_dispatch(device, mp_model_forward, args)
-            else:
+            elif self.pseudo_output:
                 self.mp_parent_conn[device].send_bytes(msg)
-        # Same deferred-ack scheme as forward_tp: only the inline pseudo-worker's result is
-        # consumed here, child acks drain at the next dispatch
-        r = self.tp_worker_result(self.tp_output_device)
-        assert r is None, "TP logic error"
-        self.tp_pending_acks = [d for d in self.active_devices if d != self.tp_output_device]
-        self.tp_pending_acks.append(-1)
-        # See forward_tp: the exported recurrent-state handles must outlive the deferred acks
-        self.tp_pending_refs = (args, params.get("recurrent_states"))
-        self.restore_tp_params(params, reserve)
+            else:
+                # Real spawned output worker: every device (incl. output) is a real worker; none runs inline.
+                self.tp_worker_dispatch(device, mp_model_forward, args)
+        if self.pseudo_output:
+            # Same deferred-ack scheme as forward_tp: only the inline pseudo-worker's result is
+            # consumed here, child acks drain at the next dispatch
+            r = self.tp_worker_result(self.tp_output_device)
+            assert r is None, "TP logic error"
+            self.tp_pending_acks = [d for d in self.active_devices if d != self.tp_output_device]
+            self.tp_pending_acks.append(-1)
+            # See forward_tp: the exported recurrent-state handles must outlive the deferred acks
+            self.tp_pending_refs = (args, params.get("recurrent_states"))
+            self.restore_tp_params(params, reserve)
+        else:
+            for device in self.active_devices:
+                r = self.tp_worker_result(device)
+                assert r is None, "TP logic error"
+            self.tp_worker_result(-1)
+            self.restore_tp_params(params, reserve)
         return None
 
 
@@ -616,6 +762,7 @@ class Model_TPMixin:
         params: dict,
         last_kv_module_idx: int,
         modules: list,
+        return_hidden: bool = False,
     ):
         self.tp_worker_dispatch(-1, mp_cpu_reduce, ())
 
@@ -623,26 +770,41 @@ class Model_TPMixin:
         # Keep the output-device pseudo-worker last for the same reason as prefill_tp(): its send() path executes
         # immediately in the main process and may block inside TP collectives until child workers arrive.
         # Shared pre-pickled command bytes for child ranks, as in prefill_tp
-        args = (x, params, last_kv_module_idx, False, None)
+        args = (x, params, last_kv_module_idx, False, None, return_hidden)
         msg = ForkingPickler.dumps((mp_model_forward, args))
         for device in self.active_devices:
-            if device == self.tp_output_device:
+            if self.pseudo_output and device == self.tp_output_device:
                 self.tp_worker_dispatch(device, mp_model_forward, args)
-            else:
+            elif self.pseudo_output:
                 self.mp_parent_conn[device].send_bytes(msg)
-        # The output-device pseudo-worker ran inline during the dispatch loop above, so its result
-        # is already buffered. The child ranks' None acks (and the CPU helper's) are left in flight
-        # and drained at the next dispatch, letting the caller queue sampling work on the output
-        # device while the child processes finish their module walks
-        out = self.tp_worker_result(self.tp_output_device)
-        assert out is not None, "TP logic error"
-        self.tp_pending_acks = [d for d in self.active_devices if d != self.tp_output_device]
-        self.tp_pending_acks.append(-1)
-        # Pin the exported recurrent-state handles too: restore_tp_params swaps them out of the
-        # params dict in place, so holding args alone would not keep their shared storages alive
-        self.tp_pending_refs = (args, params.get("recurrent_states"))
-        self.restore_tp_params(params, reserve)
-        return out
+            else:
+                # Real spawned output worker: every device (incl. output) is a real worker; none runs inline.
+                self.tp_worker_dispatch(device, mp_model_forward, args)
+        if self.pseudo_output:
+            # The output-device pseudo-worker ran inline during the dispatch loop above, so its result
+            # is already buffered. The child ranks' None acks (and the CPU helper's) are left in flight
+            # and drained at the next dispatch, letting the caller queue sampling work on the output
+            # device while the child processes finish their module walks
+            out = self.tp_worker_result(self.tp_output_device)
+            assert out is not None, "TP logic error"
+            self.tp_pending_acks = [d for d in self.active_devices if d != self.tp_output_device]
+            self.tp_pending_acks.append(-1)
+            # Pin the exported recurrent-state handles too: restore_tp_params swaps them out of the
+            # params dict in place, so holding args alone would not keep their shared storages alive
+            self.tp_pending_refs = (args, params.get("recurrent_states"))
+            self.restore_tp_params(params, reserve)
+            return out
+        else:
+            # Real output worker: results come back over the return arena; collect the single non-None result.
+            return_tensors = []
+            for device in self.active_devices:
+                r = self.tp_worker_result(device)
+                if r is not None:
+                    return_tensors.append(r)
+            assert len(return_tensors) == 1, "TP logic error"
+            self.tp_worker_result(-1)
+            self.restore_tp_params(params, reserve)
+            return return_tensors[0]
 
 
     def tp_rotate_cache_pages(self, cache_id: int, all_rotations: torch.Tensor):

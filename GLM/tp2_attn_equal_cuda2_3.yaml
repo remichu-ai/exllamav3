@@ -1,0 +1,4 @@
+# Keep MLA attention evenly split across the RTX 5090/4090 TP pair.
+attn:
+  - {device: 2, first: 0, last: 32}
+  - {device: 3, first: 32, last: 64}

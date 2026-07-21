@@ -1,5 +1,6 @@
 from __future__ import annotations
 import torch
+import os
 from ...model.config import Config
 from .exl3_lib.quantize import preapply_had_l, preapply_had_r, had_k, had_n
 from ...ext import exllamav3_ext as ext
@@ -73,7 +74,7 @@ class LinearEXL3:
         self.mcg = self.mcg_tensor is not None
         self.mul1 = self.mul1_tensor is not None
 
-        self.bsz1_xh_args = (self.trellis.device, (1, self.in_features), self.out_dtype)
+        self.bsz1_xh_args = (self.trellis.device, (2, self.in_features), torch.half)
         self.bc = ext.BC_LinearEXL3(
             self.trellis,
             self.suh,
@@ -123,6 +124,20 @@ class LinearEXL3:
         if not reconstruct:
             rows = x.numel() // x.shape[-1]
             if rows <= AUTO_RECONSTRUCT_THRESHOLD or self.config.infer_params.no_reconstruct:
+                use_local_gemv = rows == 1 and os.environ.get("EXL3_GEMV_BSZ1", "0") != "0"
+                if self.mul1 and int(os.environ.get("EXL3_INT8_GEMV", "0")) > 0:
+                    use_local_gemv = False
+                if use_local_gemv:
+                    dtype = out_dtype or self.default_out_dtype
+                    shape = x.shape
+                    out_shape = shape[:-1] + (self.out_features,)
+                    x_flat = x.view(rows, self.in_features)
+                    y = torch.empty(out_shape, dtype = dtype, device = x.device)
+                    y_flat = y.view(rows, self.out_features)
+                    ext.exl3_gemv(x_flat, self.trellis, y_flat, self.suh, g_tensor_cache.get(self.trellis.device, (1, self.in_features), torch.half), self.svh, self.mcg, self.mul1)
+                    if self.bias is not None:
+                        y += self.bias
+                    return y
                 dtype = out_dtype or self.default_out_dtype
                 return self.bc.run_alloc(x, self.out_features, dtype == torch.float)
 
@@ -160,19 +175,27 @@ class LinearEXL3:
         xh = torch.empty_like(x)
         ext.had_r_128(x, xh, self.suh, None, 1.0)
 
-        if self.out_features <= MAX_RECONSTRUCT_SLICE_N:
-            w = torch.empty((self.in_features, self.out_features), dtype = torch.half, device = self.trellis.device)
-            ext.reconstruct(w, self.trellis, self.K, self.mcg, self.mul1)
-            ext.hgemm(xh, w, y_)
-        else:
-            numel_ = self.in_features * MAX_RECONSTRUCT_SLICE_N
-            w_ = torch.empty((numel_,), dtype = torch.half, device = self.trellis.device)
-            for n_start in range(0, self.out_features, MAX_RECONSTRUCT_SLICE_N):
-                n_end = min(n_start + MAX_RECONSTRUCT_SLICE_N, self.out_features)
-                numel = self.in_features * (n_end - n_start)
-                w = w_[:numel].view(self.in_features, n_end - n_start)
-                ext.reconstruct_slice(w, self.trellis, self.K, self.mcg, self.mul1, n_start)
-                ext.hgemm(xh, w, y_[:, n_start:n_end])
+        # Allocate the dequant workspace with an OOM fallback to smaller output
+        # slices (must stay multiples of 128 for reconstruct_slice). On tightly
+        # packed devices (e.g. 24 GB tail GPUs at 64k+ context) the full
+        # [in_features, out_features] fp16 workspace may not fit even when the
+        # matmul itself would; smaller slices trade a few extra kernel launches
+        # for a bounded footprint instead of a hard OOM.
+        slice_n = min(self.out_features, MAX_RECONSTRUCT_SLICE_N)
+        w_ = None
+        while w_ is None:
+            try:
+                w_ = torch.empty((self.in_features * slice_n,), dtype = torch.half, device = self.trellis.device)
+            except torch.OutOfMemoryError:
+                if slice_n <= 128:
+                    raise
+                slice_n = max(128, (slice_n // 2 + 127) // 128 * 128)
+        for n_start in range(0, self.out_features, slice_n):
+            n_end = min(n_start + slice_n, self.out_features)
+            numel = self.in_features * (n_end - n_start)
+            w = w_[:numel].view(self.in_features, n_end - n_start)
+            ext.reconstruct_slice(w, self.trellis, self.K, self.mcg, self.mul1, n_start)
+            ext.hgemm(xh, w, y_[:, n_start:n_end])
 
         ext.had_r_128(y_, y_, None, self.svh, 1.0)
 

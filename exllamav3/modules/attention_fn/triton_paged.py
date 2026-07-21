@@ -160,8 +160,6 @@ def _paged_attn_splitdv_kernel(
         l = l_new
 
     if HAS_SINKS:
-        # Learned per-head sink: one extra exp(sink - m) term in the softmax denominator,
-        # contributing no value (gpt-oss style)
         sink = tl.load(sinks + q_head).to(tl.float32)
         m_top = tl.maximum(m, sink)
         alpha_s = tl.where(m == -float("inf"), 0.0, tl.exp(m - m_top))
@@ -312,12 +310,12 @@ def _check_tensor(name: str, tensor: torch.Tensor, dtype: torch.dtype | None = t
 
 
 def _prep_sinks(sinks: torch.Tensor | None, n_q_heads: int, dummy: torch.Tensor):
-    """Validate a learned attention-sinks tensor (one logit per q head, gpt-oss style) and
-    return (pointer arg, HAS_SINKS). The caller's dummy stands in when sinks are absent."""
     if sinks is None:
         return dummy, False
     if sinks.shape != (n_q_heads,):
         raise ValueError("sinks must have shape (n_q_heads,)")
+    if sinks.device != dummy.device:
+        raise ValueError("sinks must be on the same CUDA device as q")
     if sinks.dtype != torch.float32 or not sinks.is_contiguous():
         sinks = sinks.float().contiguous()
     return sinks, True
@@ -432,7 +430,7 @@ def paged_attn_triton(
     num_pages_per_seq = block_table.shape[1]
 
     with torch.cuda.device(q.device):
-        if k is not None and kv_append_len:
+        if kv_append_len:
             update_block_d = triton.next_power_of_2(head_dim)
             update_grid = (bsz * kv_append_len, n_kv_heads, triton.cdiv(head_dim, update_block_d))
             _paged_kv_update_kernel[update_grid](
@@ -584,7 +582,7 @@ def paged_attn_triton_longq(
 
     num_pages_per_seq = block_table.shape[1]
     with torch.cuda.device(q.device):
-        if k is not None and kv_append_len:
+        if kv_append_len:
             update_block_d = triton.next_power_of_2(head_dim)
             _paged_kv_update_kernel[(bsz * kv_append_len, n_kv_heads, triton.cdiv(head_dim, update_block_d))](
                 k,
@@ -697,8 +695,6 @@ def fn_triton_paged_attn_longq(args: AttnArgs) -> torch.Tensor | None:
         softcap=args.softcap,
         sinks=args.sinks,
     )
-
-
 # Quantized-cache support: the cache stores t = quant(H32 x / sqrt(32) / s) per 32-value group
 # (see exllamav3_ext/cache/q_cache_kernels.cuh). Because the rotation is orthonormal and block-
 # diagonal (never crossing heads), it folds out of the attention inner loop entirely:

@@ -1,0 +1,27 @@
+# MiniMax-M3 mini4 sandwich model: TWO TP2 segments + ls tail, NCCL backend variant.
+# Same layer/device layout as topo_mini4_tp_tp_ls.yaml but uses NCCL for both TP segments to validate the
+# backend matrix (the multi-TP blocker affected both native and nccl, so both must be shown fixed).
+segments:
+  - kind: tp
+    name: front
+    devices: [0, 1]
+    layers: [0, 1]
+    output_device: 0
+    options:
+      moe_tensor_split: true
+      tp_backend: nccl
+      tp_dev_limits: {attn: 4, moe: 6, mlp: 4, linear: 4}
+  - kind: tp
+    name: mid
+    devices: [2, 3]
+    layers: [1, 2]
+    output_device: 2
+    options:
+      moe_tensor_split: true
+      tp_backend: nccl
+      tp_dev_limits: {attn: 4, moe: 6, mlp: 4, linear: 4}
+  - kind: ls
+    name: tail
+    devices: [4]
+    layers: [2, 4]
+    include_epilog: true

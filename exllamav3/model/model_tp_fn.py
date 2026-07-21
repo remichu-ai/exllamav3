@@ -1,4 +1,5 @@
 import torch
+import torch.distributed as dist
 import traceback
 import os
 import sys
@@ -6,7 +7,7 @@ import time
 from .model_tp_shared import SMProducer, SMConsumer
 from ..ext import exllamav3_ext as ext
 from functools import lru_cache
-from .model_tp_backend import TPBackendNCCL, TPBackendNative
+from .model_tp_backend import TPBackendB12XOneshot, TPBackendNCCL, TPBackendNative
 from ..tokenizer.mm_embedding import recv_embeddings
 from ..util import log_tp, set_t0
 
@@ -68,6 +69,15 @@ def init_pg(device: int, active_devices: list[int], output_device: int, backend_
                 master = master,
                 uuid = backend_args["uuid"],
             )
+        case "b12x_oneshot":
+            backend = TPBackendB12XOneshot(
+                device = device,
+                active_devices = active_devices,
+                output_device = output_device,
+                init_method = backend_args["init_method"],
+                master = master,
+                uuid = backend_args["uuid"],
+            )
         case "native":
             backend = TPBackendNative(
                 device = device,
@@ -85,6 +95,56 @@ def init_pg(device: int, active_devices: list[int], output_device: int, backend_
     return local_context
 
 
+def _export_result(producer, result):
+    """
+    Encode a worker function result for transport back to the main process via the return arena.
+
+    CUDA tensors are copied into the return producer's shared-memory arena and described by a compact dict;
+    everything else (None, small CPU values, tuples of mixed tensors/scalars) is structured so the main-side
+    consumer can reconstruct the exact Python object. Used only by the real spawned output worker
+    (pseudo_output=False), whose results are CUDA tensors living in the worker process and therefore cannot be
+    pickled back over the pipe directly.
+    """
+    if result is None:
+        return ("none", None)
+    if isinstance(result, torch.Tensor):
+        # Move to host before sending: the arena's overflow fallback calls tensor.share_memory_(), which is only
+        # valid on a CPU tensor. .cpu() is a no-op when the tensor is already on host, so the common (in-arena)
+        # path pays nothing extra.
+        return ("tensor", producer.send(result.cpu()))
+    if isinstance(result, tuple):
+        parts = []
+        for r in result:
+            if isinstance(r, torch.Tensor):
+                parts.append(("t", producer.send(r.cpu())))
+            else:
+                parts.append(("i", r))
+        return ("tuple", parts)
+    return ("inline", result)
+
+
+def _import_result(consumer, descriptor):
+    """
+    Reconstruct a worker result on the main side from a descriptor produced by _export_result.
+
+    CUDA tensors are materialized onto the consumer's device (the segment output device).
+    """
+    kind, payload = descriptor
+    if kind == "none":
+        return None
+    if kind == "tensor":
+        return consumer.recv(payload, cuda = True)
+    if kind == "tuple":
+        out = []
+        for sub_kind, sub_payload in payload:
+            if sub_kind == "t":
+                out.append(consumer.recv(sub_payload, cuda = True))
+            else:
+                out.append(sub_payload)
+        return tuple(out)
+    return payload
+
+
 def mp_model_worker(
     conn,
     device: int,
@@ -99,6 +159,13 @@ def mp_model_worker(
     if install_parent_death_signal():
         log_tp(device, f"Installed parent death signal")
 
+    # When this worker IS the segment's output device it owns the return channel: a shared-memory producer whose
+    # consumer lives in the main process. This lets a real (spawned) output worker return CUDA result tensors
+    # (boundary hidden state, gathered logits, argmax) back to the orchestrator without the main process having to
+    # be a rank in the process group. The output worker is also the native backend master (it owns the SHMs).
+    is_output_worker = device == output_device
+    master = is_output_worker
+
     # EXL3_TP_SPIN_RECV=<ms>: after finishing a command, poll the pipe hot for this many ms before
     # falling back to a blocking recv. A blocking recv pays scheduler wake latency (tens to hundreds
     # of us depending on C-states) at the start of every forward pass; during decode the next command
@@ -107,8 +174,16 @@ def mp_model_worker(
     spin_recv_s = float(os.environ.get("EXL3_TP_SPIN_RECV", "0")) / 1e3
 
     with torch.inference_mode():
-        local_context = init_pg(device, active_devices, output_device, backend_args)
+        local_context = init_pg(device, active_devices, output_device, backend_args, master = master)
         local_context["inf_consumer"] = SMConsumer(producer, device = device, pin_memory = True)
+
+        # A real output worker publishes its return arena up front so the main process can build the matching
+        # consumer before any dispatch. This is a one-time per-segment handshake.
+        return_producer = None
+        if is_output_worker:
+            return_producer = SMProducer(buffer_size = 256 * 1024**2)
+            log_tp(device, f"Output worker: sending return_init")
+            conn.send(("return_init", return_producer.export()))
 
         # Dispatch loop
         while True:
@@ -122,11 +197,20 @@ def mp_model_worker(
                 torch.cuda.synchronize()
                 local_context["inf_consumer"].close()
                 local_context["backend"].close()
+                if return_producer is not None:
+                    return_producer.close()
                 break
+            # The previous result (if any) has been consumed by the main process before this command arrived, so
+            # it is safe to reset the return arena now for the next result.
+            if return_producer is not None:
+                return_producer.clear()
             func, args = msg
             try:
                 result = func(local_context, *args)
-                conn.send(result)
+                if return_producer is not None:
+                    conn.send(("result", _export_result(return_producer, result)))
+                else:
+                    conn.send(result)
             except Exception as e:
                 tb = traceback.TracebackException.from_exception(e)
                 print("-" * 40)
@@ -148,6 +232,25 @@ def mp_set_plan(local_context: dict, plan: dict, active_devices: list):
     """
     local_context["plan"] = plan
     local_context["active_devices"] = active_devices
+
+
+def mp_create_moe_pair_groups(local_context: dict, moe_pair_groups: dict):
+    """
+    Used by TP loader to create NCCL sub-process-groups for MoE expert pairs.
+
+    dist.new_group is collective: every NCCL worker must enter it for each pair, in the same order,
+    so the rendezvous completes. Each worker keeps only the groups that contain its own rank. The CPU
+    helper process (device < 0) is not part of the NCCL group and must skip.
+    """
+    device = local_context["device"]
+    if device < 0:
+        return
+    rank = local_context["rank"]
+    local_context["moe_pair_groups"] = {}
+    for ranks in sorted(moe_pair_groups.keys()):
+        group = dist.new_group(list(ranks))
+        if rank in ranks:
+            local_context["moe_pair_groups"][ranks] = group
 
 
 def mp_set_consumer(local_context: dict, producer_exp: SMProducer | dict):
@@ -222,6 +325,235 @@ def mp_model_append_gather(local_context: dict):
     return None
 
 
+def _tp_module_profile_enabled():
+    return os.environ.get("EXL_TP_MODULE_PROFILE") == "1"
+
+
+def _tp_module_profile_state(local_context: dict, create: bool = True):
+    if not _tp_module_profile_enabled():
+        return None
+    prof = local_context.get("module_profile")
+    if prof is None and create:
+        prof = {
+            "profile_on": True,
+            "events": [],
+            "elapsed_records": []
+        }
+        local_context["module_profile"] = prof
+    return prof
+
+
+def _tp_module_profile_reset_state(local_context: dict):
+    prof = _tp_module_profile_state(local_context)
+    if prof is None:
+        return None
+    prof["profile_on"] = True
+    prof["events"] = []
+    prof["elapsed_records"] = []
+    return prof
+
+
+def _tp_module_profile_module_info(module):
+    return {
+        "key": getattr(module, "key", type(module).__name__),
+        "cls": type(module).__name__,
+        "layer_idx": getattr(module, "layer_idx", None)
+    }
+
+
+def _tp_module_profile_record_event(local_context: dict, category: str, module, start, end, shape):
+    prof = _tp_module_profile_state(local_context, create = False)
+    if prof is None or not prof.get("profile_on"):
+        return
+    info = _tp_module_profile_module_info(module)
+    prof["events"].append({
+        "category": category,
+        "start": start,
+        "end": end,
+        "shape": tuple(shape) if shape is not None else None,
+        **info
+    })
+
+
+def _tp_module_profile_record_elapsed(local_context: dict, category: str, key: str, cls: str, elapsed_ms: float, layer_idx, shape):
+    prof = _tp_module_profile_state(local_context, create = False)
+    if prof is None or not prof.get("profile_on"):
+        return
+    prof["elapsed_records"].append({
+        "category": category,
+        "key": key,
+        "cls": cls,
+        "layer_idx": layer_idx,
+        "shape": tuple(shape) if shape is not None else None,
+        "ms": float(elapsed_ms)
+    })
+
+
+def _tp_module_profile_event(local_context: dict, category: str, module, shape, fn):
+    prof = _tp_module_profile_state(local_context, create = False)
+    if prof is None or not prof.get("profile_on"):
+        return fn()
+    start = torch.cuda.Event(enable_timing = True)
+    end = torch.cuda.Event(enable_timing = True)
+    start.record()
+    result = fn()
+    end.record()
+    _tp_module_profile_record_event(local_context, category, module, start, end, shape)
+    return result
+
+
+def _tp_module_profile_summarize(local_context: dict):
+    prof = _tp_module_profile_state(local_context, create = False)
+    device = local_context["device"]
+    rank = local_context["rank"]
+    if prof is None:
+        return {"enabled": False, "device": device, "rank": rank}
+
+    prof["profile_on"] = False
+    torch.cuda.synchronize(device)
+
+    records = []
+    for rec in prof["events"]:
+        records.append({
+            "category": rec["category"],
+            "key": rec["key"],
+            "cls": rec["cls"],
+            "layer_idx": rec["layer_idx"],
+            "shape": rec["shape"],
+            "ms": rec["start"].elapsed_time(rec["end"])
+        })
+    records += list(prof["elapsed_records"])
+
+    def add_row(table, key, ms):
+        row = table.setdefault(key, {"count": 0, "ms": 0.0, "max_ms": 0.0})
+        row["count"] += 1
+        row["ms"] += ms
+        row["max_ms"] = max(row["max_ms"], ms)
+
+    by_category = {}
+    by_class = {}
+    by_key = {}
+    by_category_decode = {}
+    by_class_decode = {}
+    by_key_decode = {}
+    total_ms = 0.0
+    total_decode_ms = 0.0
+
+    def is_decode_record(rec):
+        shape = rec.get("shape")
+        if shape is None or len(shape) < 2:
+            return False
+        return int(shape[1]) == 1
+
+    for rec in records:
+        ms = rec["ms"]
+        if rec["category"] == "module_forward":
+            total_ms += ms
+            if is_decode_record(rec):
+                total_decode_ms += ms
+        add_row(by_category, rec["category"], ms)
+        add_row(by_class, (rec["category"], rec["cls"]), ms)
+        add_row(by_key, (rec["category"], rec["key"], rec["cls"], rec["layer_idx"]), ms)
+        if is_decode_record(rec):
+            add_row(by_category_decode, rec["category"], ms)
+            add_row(by_class_decode, (rec["category"], rec["cls"]), ms)
+            add_row(by_key_decode, (rec["category"], rec["key"], rec["cls"], rec["layer_idx"]), ms)
+
+    top = sorted(records, key = lambda r: r["ms"], reverse = True)[:20]
+    decode_records = [r for r in records if is_decode_record(r)]
+    return {
+        "enabled": True,
+        "device": device,
+        "rank": rank,
+        "total_module_forward_ms": total_ms,
+        "total_decode_module_forward_ms": total_decode_ms,
+        "record_count": len(records),
+        "decode_record_count": len(decode_records),
+        "by_category": [
+            {"category": category, **row}
+            for category, row in sorted(by_category.items())
+        ],
+        "by_category_decode": [
+            {"category": category, **row}
+            for category, row in sorted(by_category_decode.items())
+        ],
+        "by_class": [
+            {"category": category, "cls": cls, **row}
+            for (category, cls), row in sorted(by_class.items())
+        ],
+        "by_class_decode": [
+            {"category": category, "cls": cls, **row}
+            for (category, cls), row in sorted(by_class_decode.items())
+        ],
+        "top": top,
+        "top_decode": sorted(decode_records, key = lambda r: r["ms"], reverse = True)[:20],
+        "top_by_key": [
+            {"category": category, "key": key, "cls": cls, "layer_idx": layer_idx, **row}
+            for (category, key, cls, layer_idx), row in sorted(by_key.items(), key = lambda kv: kv[1]["ms"], reverse = True)[:20]
+        ],
+        "top_by_key_decode": [
+            {"category": category, "key": key, "cls": cls, "layer_idx": layer_idx, **row}
+            for (category, key, cls, layer_idx), row in sorted(by_key_decode.items(), key = lambda kv: kv[1]["ms"], reverse = True)[:20]
+        ]
+    }
+
+
+def mp_module_profile_reset(local_context: dict):
+    prof = _tp_module_profile_reset_state(local_context)
+    return {
+        "enabled": prof is not None,
+        "device": local_context["device"],
+        "rank": local_context["rank"]
+    }
+
+
+def mp_module_profile_summary(local_context: dict):
+    return _tp_module_profile_summarize(local_context)
+
+
+def mp_bsm_phase_reset(local_context: dict):
+    from ..modules.block_sparse_mlp import bsm_phase_reset
+    bsm_phase_reset()
+    return {"device": local_context["device"], "rank": local_context["rank"]}
+
+
+def mp_bsm_phase_summary(local_context: dict):
+    from ..modules.block_sparse_mlp import bsm_phase_summary
+    return {
+        "device": local_context["device"],
+        "rank": local_context["rank"],
+        "phases": bsm_phase_summary(),
+    }
+    return _tp_module_profile_summarize(local_context)
+
+
+def mp_tp_backend_profile_reset(local_context: dict):
+    backend = local_context.get("backend")
+    enabled = bool(getattr(backend, "profile", False))
+    if enabled and hasattr(backend, "profile_reset"):
+        backend.profile_reset()
+    return {
+        "enabled": enabled,
+        "device": local_context["device"],
+        "rank": local_context["rank"],
+    }
+
+
+def mp_tp_backend_profile_summary(local_context: dict):
+    backend = local_context.get("backend")
+    enabled = bool(getattr(backend, "profile", False))
+    if enabled and hasattr(backend, "profile_summary"):
+        out = backend.profile_summary()
+    else:
+        out = {}
+    out.update({
+        "enabled": enabled,
+        "device": local_context["device"],
+        "rank": local_context["rank"],
+    })
+    return out
+
+
 def mp_model_forward(
     local_context: dict,
     shared_input: dict,
@@ -229,9 +561,15 @@ def mp_model_forward(
     last_kv_module_idx: int,
     prefill: bool,
     single_idx: int,
+    return_hidden: bool = False,
 ):
     """
     Forward pass for parallel slice of a model
+
+    :param return_hidden:
+        Hybrid PP+TP boundary flag. When set, the final hidden state is returned only on the TP output device
+        (and None elsewhere) instead of relying on an OutputGather module to return logits on a single device.
+        Used so the main process can hand the full hidden state off to the layer-split overflow region.
     """
     backend = local_context["backend"]
     # The pass-start barrier aligns all rank streams before the first collective. The collectives
@@ -248,6 +586,7 @@ def mp_model_forward(
         "cache_seqlens",
         "positions",
         "position_ids",
+        "_glm_dsa_topk",
         "recurrent_slots",
         "inv_freq",
     ]:
@@ -259,7 +598,21 @@ def mp_model_forward(
     if p is not None:
         params["indexed_embeddings"] = recv_embeddings(consumer, p)
 
+    for key, p in list(params.items()):
+        if isinstance(p, dict) and "method" in p:
+            params[key] = consumer.recv(p, cuda = True)
+
     params["backend"] = backend
+    params["_tp_hidden_trace_is_output_device"] = local_context["device"] == local_context["output_device"]
+    params["_tp_hidden_trace_device"] = local_context["device"]
+    params["_tp_hidden_trace_rank"] = local_context["rank"]
+    module_profile = _tp_module_profile_state(local_context, create = False)
+    if module_profile is not None and module_profile.get("profile_on"):
+        def _record_elapsed(category, key, cls, elapsed_ms, layer_idx = None, shape = None):
+            _tp_module_profile_record_elapsed(local_context, category, key, cls, elapsed_ms, layer_idx, shape)
+        params["_tp_module_profile_record_elapsed"] = _record_elapsed
+        if not prefill and "minimax_m3_decode_profile" not in params:
+            params["minimax_m3_decode_profile"] = True
 
     x = consumer.recv(shared_input)
 
@@ -269,14 +622,41 @@ def mp_model_forward(
             x = x[..., -num:, :].contiguous()
         if prefill:
             params["prefill"] = (idx == last_kv_module_idx)
-        x = module.prepare_for_device(x, params)
-        x = module.forward(x, params)
+        x = _tp_module_profile_event(
+            local_context,
+            "module_prepare",
+            module,
+            x.shape,
+            lambda: module.prepare_for_device(x, params)
+        )
+        x = _tp_module_profile_event(
+            local_context,
+            "module_forward",
+            module,
+            x.shape,
+            lambda: module.forward(x, params)
+        )
+        if params.get("debug_tp_trace") and local_context["device"] == local_context["output_device"]:
+            xf = x.float()
+            sample = x.reshape(-1)[:4].float().detach().cpu().tolist()
+            print(
+                f"TP_TRACE idx={idx} key={getattr(module, 'key', type(module).__name__)} "
+                f"shape={tuple(x.shape)} mean={xf.mean().item():.6g} "
+                f"std={xf.std().item():.6g} absmax={xf.abs().max().item():.6g} "
+                f"sample={sample}",
+                flush=True
+            )
         if prefill and idx == last_kv_module_idx:
             backend.end_cpu_reduce_jobs()
             del params["prefill"]
             return None
 
     backend.end_cpu_reduce_jobs()
+    # Hybrid boundary: only the output device returns the full hidden state for the overflow handoff.
+    if return_hidden and local_context["device"] != local_context["output_device"]:
+        return None
+    if return_hidden and params.get("_tp_return_glm_dsa_topk"):
+        return x, params.get("_glm_dsa_topk")
     return x
 
 

@@ -84,6 +84,7 @@ print("Version:", version)
 setup(
     name="exllamav3",
     version=version,
+    description="ExLlamaV3 fork with EXL3 support for GLM-5.2",
     packages=[
         "exllamav3",
         "exllamav3.generator",
@@ -106,7 +107,14 @@ setup(
         "exllamav3.loader",
         "exllamav3.util",
     ],
-    url="https://github.com/turboderp-org/exllamav3",
+    url="https://github.com/remichu-ai/exllamav3",
+    project_urls={
+        "GLM-5.2 vLLM integration": (
+            "https://github.com/remichu-ai/vllm/tree/"
+            "glm52-share-cleanup/EXL3"
+        ),
+        "Upstream": "https://github.com/turboderp-org/exllamav3",
+    },
     license="MIT",
     author="turboderp",
     install_requires=[

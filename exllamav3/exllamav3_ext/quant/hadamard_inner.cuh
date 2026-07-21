@@ -412,10 +412,9 @@ void had_hf_r_128_guad_inner
     ((half4*) output_ptr)[t] = vg;
 }
 
-// Fused op: o += float(out_had(i)), atomic
-
+template<bool use_atomic>
 inline __device__
-void had_hf_r_128_d_inner
+void had_hf_r_128_d_inner_
 (
     const half* __restrict__ input_ptr,
     float* __restrict__ output_ptr,
@@ -457,7 +456,7 @@ void had_hf_r_128_d_inner
     h2 *= __low2float(scales.y);
     h3 *= __high2float(scales.y);
 
-    // Reshuffle in shmem for coalesced store with atomicAdd
+    // Reshuffle in shmem for coalesced output
     extern __shared__ float temp_shared[];
     int warp_id = threadIdx.x / 32;
     float* sh = temp_shared + warp_id * 128;
@@ -466,8 +465,46 @@ void had_hf_r_128_d_inner
     sh[t * 4 + 2] = h2;
     sh[t * 4 + 3] = h3;
     __syncwarp();
-    atomicAdd(output_ptr +  0 + t, sh[ 0 + t]);
-    atomicAdd(output_ptr + 32 + t, sh[32 + t]);
-    atomicAdd(output_ptr + 64 + t, sh[64 + t]);
-    atomicAdd(output_ptr + 96 + t, sh[96 + t]);
+    if constexpr (use_atomic)
+    {
+        atomicAdd(output_ptr +  0 + t, sh[ 0 + t]);
+        atomicAdd(output_ptr + 32 + t, sh[32 + t]);
+        atomicAdd(output_ptr + 64 + t, sh[64 + t]);
+        atomicAdd(output_ptr + 96 + t, sh[96 + t]);
+    }
+    else
+    {
+        output_ptr[ 0 + t] = sh[ 0 + t];
+        output_ptr[32 + t] = sh[32 + t];
+        output_ptr[64 + t] = sh[64 + t];
+        output_ptr[96 + t] = sh[96 + t];
+    }
+}
+
+// Fused op: o += float(out_had(i)), atomic
+
+inline __device__
+void had_hf_r_128_d_inner
+(
+    const half* __restrict__ input_ptr,
+    float* __restrict__ output_ptr,
+    const half* __restrict__ post_scale,
+    const float r_scale
+)
+{
+    had_hf_r_128_d_inner_<true>(input_ptr, output_ptr, post_scale, r_scale);
+}
+
+// Fused op: o = float(out_had(i)), conflict-free route partial
+
+inline __device__
+void had_hf_r_128_dw_inner
+(
+    const half* __restrict__ input_ptr,
+    float* __restrict__ output_ptr,
+    const half* __restrict__ post_scale,
+    const float r_scale
+)
+{
+    had_hf_r_128_d_inner_<false>(input_ptr, output_ptr, post_scale, r_scale);
 }

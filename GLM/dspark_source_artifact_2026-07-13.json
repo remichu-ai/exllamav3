@@ -1,0 +1,18 @@
+{
+  "repo_id": "RedHatAI/GLM-5.2-speculator.dspark",
+  "revision": "a278cc09c65def2b23cabb6d2273d911a811135e",
+  "local_source": "/mnt/nvme2n1/gallama2/models/GLM-5.2-speculator.dspark",
+  "model_safetensors_bytes": 7614140882,
+  "model_safetensors_sha256": "f37949296ef25ea6549dbb81d3d3f4f5084a70358d26bd16a10ef42fa328311c",
+  "source_tensor_count": 64,
+  "source_parameter_count": 3807067009,
+  "quantization_policy": {
+    "backbone_and_fc": "EXL3 8-bit MUL1",
+    "lm_head": "EXL3 8-bit MUL1 via head_bits",
+    "embed_tokens": "BF16 embedding lookup for the correctness-first artifact",
+    "markov_w1": "BF16 embedding lookup; current ExLlamaV3 Embedding has no EXL3 quantization scheme",
+    "markov_w2": "raw checkpoint BF16 tensor; deliberately outside EXL3 allocation",
+    "norms": "BF16",
+    "confidence_head": "raw checkpoint BF16 weight and bias; executed in fixed-depth shadow mode"
+  }
+}

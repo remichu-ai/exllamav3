@@ -1,0 +1,18 @@
+# Capacity-focused selective EP feasibility fixture.
+#
+# The medium26 model remains on cuda:0 except routed layer 21: cuda:0 owns
+# experts [0,128) and cuda:1 owns experts [128,256), with no duplication.
+# All other layers remain ordinary whole-layer execution on cuda:0.
+# Requires GLM_MOE_EP_ISLAND=1.
+segments:
+  - kind: ep
+    name: medium26_ep_selective1
+    devices: [0, 1]
+    layers: [0, 26]
+    output_device: 0
+    include_epilog: true
+    options:
+      owner_device: 0
+      peer_device: 1
+      split_expert: 128
+      selected_layer_range: [21, 22]

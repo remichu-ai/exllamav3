@@ -1,0 +1,4 @@
+# Force 2-way MLA attention TP to 32/32 heads so b12x SM120 prefill HPB=16 is satisfied.
+attn:
+  - {device: 0, first: 0, last: 32}
+  - {device: 1, first: 32, last: 64}

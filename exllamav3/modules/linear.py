@@ -98,6 +98,7 @@ class Linear(Module):
         # (padded) weight are zero-extended in forward(). allow_input_padding marks layers whose
         # inputs already arrive padded (e.g. MoE down projections fed from padded gate/up)
         self.allow_input_padding = allow_input_padding
+        self.needs_input_padding = self.in_features_unpadded < self.in_features and not allow_input_padding
 
         if caps is not None:
             self.caps.update(caps)
@@ -497,7 +498,7 @@ class Linear(Module):
         # pad_to, e.g. gpt-oss hidden_size 2880), zero-extend the input. The padded weight rows
         # are zeros, so this is exact; H capture below sees the padded width, keeping the
         # quantizer's Hadamard blocks aligned
-        if x.shape[-1] < self.in_features:
+        if self.needs_input_padding and x.shape[-1] < self.in_features:
             x = torch.nn.functional.pad(x, (0, self.in_features - x.shape[-1]))
 
         if self.qmap and "capture" in params:

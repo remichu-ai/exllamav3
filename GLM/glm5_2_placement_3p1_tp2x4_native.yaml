@@ -1,0 +1,47 @@
+# Match the vLLM PP4/TP2 layer placement for the eight-GPU rig. ExLlamaV3
+# executes these four disjoint TP2 segments serially; this is not pipeline-
+# parallel request scheduling.
+#
+# CUDA_VISIBLE_DEVICES=0,6,7,2,1,3,4,5
+#   cuda:0-1 = RTX PRO 6000 Blackwell pair
+#   cuda:2-3 = RTX 5090 + RTX 4090 pair
+#   cuda:4-5 = first RTX 3090 pair
+#   cuda:6-7 = second RTX 3090 pair
+segments:
+  - kind: tp
+    name: stage0_native_tp2
+    devices: [0, 1]
+    layers: [0, 47]
+    output_device: 0
+    options:
+      tp_backend: native
+      moe_tensor_split: true
+      placement_yaml: GLM/tp2_attn_equal.yaml
+  - kind: tp
+    name: stage1_native_tp2
+    devices: [2, 3]
+    layers: [47, 58]
+    output_device: 2
+    options:
+      tp_backend: native
+      moe_tensor_split: true
+      placement_yaml: GLM/tp2_attn_equal_cuda2_3.yaml
+  - kind: tp
+    name: stage2_native_tp2
+    devices: [4, 5]
+    layers: [58, 68]
+    output_device: 4
+    options:
+      tp_backend: native
+      moe_tensor_split: true
+      placement_yaml: GLM/tp2_attn_equal_cuda4_5.yaml
+  - kind: tp
+    name: stage3_native_tp2
+    devices: [6, 7]
+    layers: [68, 78]
+    output_device: 6
+    options:
+      tp_backend: native
+      moe_tensor_split: true
+      placement_yaml: GLM/tp2_attn_equal_cuda6_7.yaml
+    include_epilog: true

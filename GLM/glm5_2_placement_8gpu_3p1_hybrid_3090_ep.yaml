@@ -1,0 +1,18 @@
+# Native-P2P tail-only EP ablation. The production front remains layer split;
+# only the four RTX 3090 tail stages become one attention-owner/expert group.
+# Expected visible order is the production order: two PRO 6000, RTX 5090,
+# RTX 4090, then four RTX 3090.
+segments:
+  - {kind: ls, name: rtx6000_a, devices: [0], layers: [0, 25], include_epilog: true}
+  - {kind: ls, name: rtx6000_b, devices: [1], layers: [25, 48]}
+  - {kind: ls, name: rtx5090, devices: [2], layers: [48, 54]}
+  - {kind: ls, name: rtx4090, devices: [3], layers: [54, 59]}
+  - kind: ep
+    name: sm86_attention_expert_group
+    devices: [4, 5, 6, 7]
+    layers: [59, 78]
+    output_device: 4
+    options:
+      owner_device: 4
+      peer_devices: [5, 6, 7]
+      expert_partition_widths: [48, 70, 69, 69]

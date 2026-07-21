@@ -1,0 +1,16 @@
+# GLM-5.2 EXL3 3.0bpw MUL1 64k placement — rebalance experiment 2026-07-13.
+#
+# nsys per-layer decode busy: Pro ~0.35-0.38 ms, 5090 0.34, 4090 0.46,
+# 3090 0.63-0.65. Moving one layer from each of two 3090s to the Pros
+# projects ~0.57 ms/token saved. Requires dropping the Pro reserve from
+# 4 GiB to ~1.5 GiB (layer ≈ 3.46 GB weights + ~0.16 GB caches at 64k).
+# Rollback: GLM/glm5_2_placement_8gpu_3bpw_64k.yaml.
+segments:
+  - {kind: ls, name: rtx6000_a, devices: [0], layers: [0, 27], include_epilog: true}
+  - {kind: ls, name: rtx6000_b, devices: [1], layers: [27, 52]}
+  - {kind: ls, name: rtx5090,   devices: [2], layers: [52, 58]}
+  - {kind: ls, name: rtx4090,   devices: [3], layers: [58, 63]}
+  - {kind: ls, name: rtx3090_a, devices: [4], layers: [63, 66]}
+  - {kind: ls, name: rtx3090_b, devices: [5], layers: [66, 70]}
+  - {kind: ls, name: rtx3090_c, devices: [6], layers: [70, 74]}
+  - {kind: ls, name: rtx3090_d, devices: [7], layers: [74, 78]}

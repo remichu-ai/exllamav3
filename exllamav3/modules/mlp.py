@@ -298,7 +298,7 @@ class MLP(Module):
             del d_
 
         if self.tp_reduce:
-            params["backend"].all_reduce(d)
+            params["backend"].all_reduce(d, tag = "mlp")
 
         return to2(d, out_dtype, self.out_dtype)
 
@@ -447,6 +447,8 @@ class GatedMLP(Module):
         intermediate_split_size: int | None = MAX_MLP_INTERMEDIATE,
         interm_dtype: torch.dtype = None,
         act_limit: float = 0.0,
+        swiglu_alpha: float = 1.702,
+        swiglu_beta: float = 1.0,
         pad_to = 128,
         gates: list[Linear | Module] = None,
         ups: list[Linear | Module] = None,
@@ -464,6 +466,8 @@ class GatedMLP(Module):
         self.intermediate_split_size = intermediate_split_size
         self.pad_to = pad_to
         self.act_limit = act_limit
+        self.swiglu_alpha = swiglu_alpha
+        self.swiglu_beta = swiglu_beta
 
         if key_fused_gate_up:
             assert not intermediate_split_size or intermediate_size <= intermediate_split_size, \
@@ -587,6 +591,7 @@ class GatedMLP(Module):
             case "silu": self.activation_fn_call = ext.silu_mul
             case "relu2": self.activation_fn_call = ext.relu2_mul
             case "gelu": self.activation_fn_call = ext.gelu_mul
+            case "swigluoai": self.activation_fn_call = self.swigluoai_mul
 
         self.tp_reduce = False
         self.multi_gu: list[MultiLinear | None] = [None] * self.num_slices
@@ -633,49 +638,39 @@ class GatedMLP(Module):
             self.gates[load_slice].inner.K == self.ups[load_slice].inner.K and
             self.gates[load_slice].inner.bias is None and
             self.ups[load_slice].inner.bias is None and
-            self.config.infer_params.use_mgemm(
-                self.gates[load_slice].inner.K,
-                self.gates[load_slice].out_features,
-                self.gates[load_slice].inner.mul1 and self.ups[load_slice].inner.mul1,
-            )
+            self.gates[load_slice].inner.K >= self.config.infer_params.mgemm_K_threshold
         ):
             self.multi_gu[load_slice] = MultiLinear(self.device, [self.gates[load_slice], self.ups[load_slice]])
 
-        # Graphed bsz-1 path: fused gate+up mgemm when available, otherwise two separate GEMV
-        # calls (the unfused configuration the int8-activation GEMV mode prefers)
         self.bc = None
-        if self.num_slices == 1 and self.downs[0].inner.bc is not None:
+        if (
+            self.activation_fn in ("silu", "gelu", "relu2")
+            and self.num_slices == 1
+            and self.multi_gu[0] is not None
+            and self.downs[0].inner.bc is not None
+        ):
             mgu = self.multi_gu[0]
-            g0, u0 = self.gates[0], self.ups[0]
-            can_separate = (
-                mgu is None and
-                g0.quant_type == "exl3" and g0.inner.bc is not None and
-                u0.quant_type == "exl3" and u0.inner.bc is not None and
-                g0.out_features == u0.out_features
+            self.bsz1_pa_args = [
+                (device, (2, 1, self.hidden_size), self.interm_dtype, "gu"),
+                (device, (2, 1, mgu.out_features), self.interm_dtype, "a1"),
+                (device, (1, 1, 1, mgu.out_features), torch.half, "a2")
+            ]
+            self.bc = ext.BC_GatedMLP(
+                *(g_tensor_cache.get(*arg) for arg in self.bsz1_pa_args),
+                mgu.ptrs_trellis,
+                mgu.ptrs_suh,
+                mgu.ptrs_svh,
+                mgu.K,
+                mgu.mcg,
+                mgu.mul1,
+                self.activation_fn == "silu",
+                self.activation_fn == "gelu",
+                self.activation_fn == "relu2",
+                self.downs[0].inner.bc,
+                self.act_limit,
+                self.gates[0].inner.bc,
+                self.ups[0].inner.bc,
             )
-            if mgu is not None or can_separate:
-                out_f = mgu.out_features if mgu is not None else g0.out_features
-                self.bsz1_pa_args = [
-                    (device, (2, 1, self.hidden_size), self.interm_dtype, "gu"),
-                    (device, (2, 1, out_f), self.interm_dtype, "a1"),
-                    (device, (1, 1, 1, out_f), torch.half, "a2")
-                ]
-                self.bc = ext.BC_GatedMLP(
-                    *(g_tensor_cache.get(*arg) for arg in self.bsz1_pa_args),
-                    mgu.ptrs_trellis if mgu is not None else None,
-                    mgu.ptrs_suh if mgu is not None else None,
-                    mgu.ptrs_svh if mgu is not None else None,
-                    mgu.K if mgu is not None else 0,
-                    bool(mgu.mcg) if mgu is not None else False,
-                    bool(mgu.mul1) if mgu is not None else False,
-                    self.activation_fn == "silu",
-                    self.activation_fn == "gelu",
-                    self.activation_fn == "relu2",
-                    g0.inner.bc if mgu is None else None,
-                    u0.inner.bc if mgu is None else None,
-                    self.downs[0].inner.bc,
-                    self.act_limit,
-                )
 
 
     @override
@@ -694,6 +689,13 @@ class GatedMLP(Module):
                 self.multi_gu[i] = None
 
 
+    def swigluoai_mul(self, gate: torch.Tensor, up: torch.Tensor, out: torch.Tensor, act_limit: float):
+        gate_f = gate.float()
+        up_f = up.float()
+        if act_limit:
+            gate_f = torch.clamp(gate_f, max = act_limit)
+            up_f = torch.clamp(up_f, min = -act_limit, max = act_limit)
+        out.copy_((gate_f * torch.sigmoid(self.swiglu_alpha * gate_f) * (up_f + self.swiglu_beta)).to(out.dtype))
     @override
     def forward(
         self,
@@ -706,7 +708,7 @@ class GatedMLP(Module):
         if self.num_slices == 0:
             d = torch.zeros_like(x, dtype = self.out_dtype)
             if self.tp_reduce:
-                params["backend"].all_reduce(d, False)
+                params["backend"].all_reduce(d, False, tag = "gated_mlp_zero")
         else:
             qs = params.get("q_mlp_slice")
             r = [qs] if qs is not None else range(0, self.num_slices)
@@ -714,12 +716,7 @@ class GatedMLP(Module):
 
             for s in r:
 
-                if self.bc is not None and bsz == 1 and q_len == 1:
-                    d = torch.empty_like(x, dtype = out_dtype or self.out_dtype)
-                    x = x.view(1, bsz * q_len, dim)
-                    self.bc.run_bsz1(x, d.view(x.shape))
-
-                elif self.multi_gu[s] is None or bsz * q_len > 32:
+                if self.multi_gu[s] is None or bsz * q_len > 32:
                     g = self.gates[s].forward(x, params)
                     u = self.ups[s].forward(x, params)
                     a = torch.empty_like(u, dtype = torch.half) if self.interm_dtype != torch.half else u
@@ -729,6 +726,14 @@ class GatedMLP(Module):
                     if d is None: d = d_
                     else: d += d_
                     del d_
+
+                elif self.bc is not None and bsz == 1 and q_len == 1 and not params.get("disable_gated_mlp_bc", False):
+                    d = torch.empty_like(x, dtype = out_dtype or self.out_dtype)
+                    x = x.view(1, bsz * q_len, dim)
+                    if torch.cuda.is_current_stream_capturing() and hasattr(self.bc, "run_bsz1_capture"):
+                        self.bc.run_bsz1_capture(x, d.view(x.shape))
+                    else:
+                        self.bc.run_bsz1(x, d.view(x.shape))
 
                 else:
                     x = x.view(1, bsz * q_len, dim)
@@ -763,7 +768,7 @@ class GatedMLP(Module):
                     del d_
 
             if self.tp_reduce:
-                params["backend"].all_reduce(d)
+                params["backend"].all_reduce(d, tag = "gated_mlp")
 
         return to2(d, out_dtype, self.out_dtype)
 
@@ -817,7 +822,9 @@ class GatedMLP(Module):
                 "out_dtype": self.out_dtype,
                 "interm_dtype": self.interm_dtype,
                 "intermediate_split_size": self.intermediate_split_size,
-                "act_limit": self.act_limit
+                "act_limit": self.act_limit,
+                "swiglu_alpha": self.swiglu_alpha,
+                "swiglu_beta": self.swiglu_beta,
             },
             "gates": [_export(self.gates[i]) for i in range(self.num_slices)],
             "ups": [_export(self.ups[i]) for i in range(self.num_slices)],

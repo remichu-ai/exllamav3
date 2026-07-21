@@ -1,0 +1,28 @@
+# GLM-5.2 EXL3 3.0bpw 8-GPU load-check placement.
+#
+# Purpose: fit the 3.0bpw quant for MTP same-prefix logit comparison. The
+# 2.25bpw F7 5-GPU placement is too concentrated for 3.0bpw and fails before
+# inference even at lower reserve.
+#
+# Current completed-rig launch:
+#   CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0,6,7,2,1,3,4,5
+#     cuda:0 = phys0  RTX PRO 6000 Blackwell, 96 GB
+#     cuda:1 = phys6  RTX PRO 6000 Blackwell, 96 GB
+#     cuda:2 = phys7  RTX 5090, 32 GB
+#     cuda:3 = phys2  RTX 4090, 24 GB
+#     cuda:4 = phys1  RTX 3090, 24 GB
+#     cuda:5 = phys3  RTX 3090, 24 GB
+#     cuda:6 = phys4  RTX 3090, 24 GB
+#     cuda:7 = phys5  RTX 3090, 24 GB
+#
+# This is a capacity/debug placement, not a speed reference. The tail spreads
+# small layer groups across all 24 GB cards to fit 3.0bpw plus minimal cache.
+segments:
+  - {kind: ls, name: rtx6000_a, devices: [0], layers: [0, 24]}
+  - {kind: ls, name: rtx6000_b, devices: [1], layers: [24, 48]}
+  - {kind: ls, name: rtx5090,   devices: [2], layers: [48, 55]}
+  - {kind: ls, name: rtx4090,   devices: [3], layers: [55, 60]}
+  - {kind: ls, name: rtx3090_a, devices: [4], layers: [60, 65]}
+  - {kind: ls, name: rtx3090_b, devices: [5], layers: [65, 70]}
+  - {kind: ls, name: rtx3090_c, devices: [6], layers: [70, 74]}
+  - {kind: ls, name: rtx3090_d, devices: [7], layers: [74, 78], include_epilog: true}

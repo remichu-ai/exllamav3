@@ -1,0 +1,26 @@
+# GLM-5.2 EXL3 3.0bpw TP+PP placement probe, 8 GPU tail.
+#
+# Purpose: capacity-safe variant after [0,60) TP over the two RTX PRO 6000s
+# did not fit the 3.0bpw MUL1 quant. Keep a same-generation/P2P TP group on
+# the two Blackwell cards, but shorten it to [0,54) and spread the remaining
+# tail over the 5090/4090/four 3090s.
+#
+# Launch with current completed-rig PCI order:
+#   CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0,6,7,2,1,3,4,5
+#     cuda:0 = phys0 RTX PRO 6000 Blackwell, 96 GB (TP rank 0)
+#     cuda:1 = phys6 RTX PRO 6000 Blackwell, 96 GB (TP rank 1)
+#     cuda:2 = phys7 RTX 5090, 32 GB
+#     cuda:3 = phys2 RTX 4090, 24 GB
+#     cuda:4 = phys1 RTX 3090, 24 GB
+#     cuda:5 = phys3 RTX 3090, 24 GB
+#     cuda:6 = phys4 RTX 3090, 24 GB
+#     cuda:7 = phys5 RTX 3090, 24 GB
+segments:
+  - {kind: tp, name: pros_tp, devices: [0, 1], layers: [0, 54], output_device: 0,
+     options: {tp_backend: nccl, moe_tensor_split: true}}
+  - {kind: ls, name: rtx5090,   devices: [2], layers: [54, 61]}
+  - {kind: ls, name: rtx4090,   devices: [3], layers: [61, 66]}
+  - {kind: ls, name: rtx3090_a, devices: [4], layers: [66, 69]}
+  - {kind: ls, name: rtx3090_b, devices: [5], layers: [69, 72]}
+  - {kind: ls, name: rtx3090_c, devices: [6], layers: [72, 75]}
+  - {kind: ls, name: rtx3090_d, devices: [7], layers: [75, 78], include_epilog: true}

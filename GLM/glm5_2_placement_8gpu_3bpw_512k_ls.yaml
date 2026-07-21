@@ -1,0 +1,18 @@
+# Capacity-focused 512k Q8 LS candidate.
+#
+# Relative to production 25/22/6/5/5/5/5/5, cascade the two Pro/5090
+# boundaries left by one layer. Counts become 24/22/7/5/5/5/5/5, moving one
+# complete layer's weights and cache pressure from the tight first Pro to the
+# 5090 without increasing the second Pro's layer count.
+# Validated with Q8 cache, reserve 0.5 GiB/device, b12x latent/extend disabled,
+# and sparse gather forced from token zero. This is a capacity profile, not the
+# production speed profile.
+segments:
+  - {kind: ls, name: rtx6000_a, devices: [0], layers: [0, 24]}
+  - {kind: ls, name: rtx6000_b, devices: [1], layers: [24, 46]}
+  - {kind: ls, name: rtx5090,   devices: [2], layers: [46, 53]}
+  - {kind: ls, name: rtx4090,   devices: [3], layers: [53, 58]}
+  - {kind: ls, name: rtx3090_a, devices: [4], layers: [58, 63]}
+  - {kind: ls, name: rtx3090_b, devices: [5], layers: [63, 68]}
+  - {kind: ls, name: rtx3090_c, devices: [6], layers: [68, 73]}
+  - {kind: ls, name: rtx3090_d, devices: [7], layers: [73, 78], include_epilog: true}

@@ -51,7 +51,6 @@ py::class_<BC_GatedDeltaNet, std::shared_ptr<BC_GatedDeltaNet>>(m, "BC_GatedDelt
 )
 .def("run_bsz1_a", &BC_GatedDeltaNet::run_bsz1_a)
 .def("run_bsz1_b", &BC_GatedDeltaNet::run_bsz1_b);
-
 py::class_<BC_GatedDeltaNetSplit, std::shared_ptr<BC_GatedDeltaNetSplit>>(m, "BC_GatedDeltaNetSplit").def
 (
     py::init<

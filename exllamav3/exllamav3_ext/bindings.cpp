@@ -46,7 +46,6 @@
 #include "parallel/all_reduce.cuh"
 
 #include "libtorch/gated_delta_net.h"
-#include "libtorch/attention.h"
 #include "libtorch/linear.h"
 #include "libtorch/gated_rmsnorm.h"
 #include "libtorch/mlp.h"
@@ -54,7 +53,73 @@
 
 #include "attention.cuh"
 
+#include "glm_idx.cuh"
+#include "glm_mla_attn.cuh"
+
 #include "sam.h"
+
+// Python-visible exl3_gemv wrapper: keeps the 8-arg signature unchanged by
+// passing nullptr for the C++-only `Graph* graph` parameter. The BC classes
+// call exl3_gemv directly (with a real graph); Python's LinearEXL3.forward
+// gate always runs eager (graph=nullptr).
+static void exl3_gemv_py
+(
+    const at::Tensor& A,
+    const at::Tensor& B,
+    at::Tensor& C,
+    const c10::optional<at::Tensor>& suh,
+    const c10::optional<at::Tensor>& A_had,
+    const c10::optional<at::Tensor>& svh,
+    bool mcg,
+    bool mul1
+)
+{
+    exl3_gemv(A, B, C, suh, A_had, svh, mcg, mul1, nullptr);
+}
+
+// Python-visible exl3_gemv_mgemm_gr wrapper for the F2 Track B Phase 3 probe.
+// The BC class calls it directly (with a real graph); the probe runs eager.
+static void exl3_gemv_mgemm_gr_py
+(
+    const at::Tensor& A,
+    const at::Tensor& B,
+    at::Tensor& C,
+    const at::Tensor& suh,
+    const at::Tensor& A_had,
+    const at::Tensor& svh,
+    const c10::optional<at::Tensor>& indices,
+    const c10::optional<at::Tensor>& weights,
+    int K,
+    bool mcg,
+    bool mul1,
+    int min_index,
+    int max_index
+)
+{
+    exl3_gemv_mgemm_gr(A, B, C, suh, A_had, svh, indices, weights, K, mcg, mul1, min_index, max_index, nullptr);
+}
+
+static void exl3_gemv_mgemm_gr_grouped_py
+(
+    const at::Tensor& A,
+    const at::Tensor& B,
+    at::Tensor& C,
+    const at::Tensor& suh,
+    const at::Tensor& A_had,
+    const at::Tensor& svh,
+    const at::Tensor& indices,
+    const c10::optional<at::Tensor>& weights,
+    int K,
+    bool mcg,
+    bool mul1,
+    int min_index,
+    int max_index,
+    bool input_per_token,
+    int slots_per_token
+)
+{
+    exl3_gemv_mgemm_gr_grouped(A, B, C, suh, A_had, svh, indices, weights, K, mcg, mul1, min_index, max_index, input_per_token, slots_per_token, nullptr);
+}
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
 {
@@ -98,9 +163,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("pack_signs", &pack_signs, "pack_signs");
     m.def("reconstruct", &reconstruct, "reconstruct");
     m.def("reconstruct_slice", &reconstruct_slice, "reconstruct_slice");
-    m.def("had_r_128", &had_r_128, "had_r_128");
+    m.def("had_r_128", [](const at::Tensor& input, const at::Tensor& output, const c10::optional<at::Tensor>& pre_scale, const c10::optional<at::Tensor>& post_scale, const float scale) { had_r_128(input, output, pre_scale, post_scale, scale, nullptr, GP_end, GP_end); }, "had_r_128");
     m.def("exl3_gemm", &exl3_gemm, "exl3_gemm");
-    m.def("exl3_gemv", &exl3_gemv, "exl3_gemv");
+    m.def("exl3_gemv", &exl3_gemv_py, "exl3_gemv");
+    m.def("exl3_gemv_mgemm_gr", &exl3_gemv_mgemm_gr_py, "exl3_gemv_mgemm_gr");
+    m.def("exl3_gemv_mgemm_gr_grouped", &exl3_gemv_mgemm_gr_grouped_py, "exl3_gemv_mgemm_gr_grouped");
     m.def("exl3_gemm_num_kernel_shapes", &exl3_gemm_num_kernel_shapes, "exl3_gemm_num_kernel_shapes");
     m.def("exl3_gemm_shape_compat", &exl3_gemm_shape_compat, "exl3_gemm_shape_compat");
     m.def("g_get_cc", &g_get_cc, "g_get_cc");
@@ -117,7 +184,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("xielu", &xielu, "xielu");
     m.def("add_sigmoid_gate", &add_sigmoid_gate, "add_sigmoid_gate");
     m.def("mul_sigmoid_", &mul_sigmoid_, "mul_sigmoid_");
-    m.def("deinterleave_qg", &deinterleave_qg, "deinterleave_qg");
     m.def("mul_sigmoid_broadcast_", &mul_sigmoid_broadcast_, "mul_sigmoid_broadcast_");
     m.def("add_sigmoid_gate_proj", &add_sigmoid_gate_proj, "add_sigmoid_gate_proj");
     m.def("add", &add, "add");
@@ -129,7 +195,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("cuda_recurrent_mamba2", &cuda_recurrent_mamba2, "cuda_recurrent_mamba2");
     m.def("cuda_causal_conv1d_update", &cuda_causal_conv1d_update, "cuda_causal_conv1d_update");
     m.def("gdn_ba_gemv", &gdn_ba_gemv, "gdn_ba_gemv");
-
     m.def("argmax_sample", &argmax_sample, "argmax_sample");
     m.def("gumbel_sample", &gumbel_sample, "gumbel_sample");
     m.def("gumbel_noise_f16", &gumbel_noise_f16, "gumbel_noise_f16");
@@ -152,6 +217,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("dequant_cache_cont", &dequant_cache_cont, "dequant_cache_cont");
     m.def("quant_cache_paged", &quant_cache_paged, "quant_cache_paged");
     m.def("dequant_cache_paged", &dequant_cache_paged, "dequant_cache_paged");
+    m.def("dequant_cache_mla_q8_rows", &dequant_cache_mla_q8_rows,
+          "dequant_cache_mla_q8_rows");
 
     m.def("count_inf_nan", &count_inf_nan, "count_inf_nan");
     m.def("histogram", &histogram, "histogram");
@@ -159,6 +226,21 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("blocksparse_mlp_routing", &blocksparse_mlp_routing, "blocksparse_mlp_routing");
     m.def("exl3_moe_max_concurrency", &exl3_moe_max_concurrency, "exl3_moe_max_concurrency");
     m.def("exl3_moe", &exl3_moe, "exl3_moe");
+    m.def("exl3_moe_partial", &exl3_moe_partial, "exl3_moe_partial");
+    m.def("exl3_moe_combine", &exl3_moe_combine, "exl3_moe_combine");
+
+    m.def("glm_idx_score", &glm_idx_score, "glm_idx_score");
+    m.def("glm_idx_fused_score_rows", &glm_idx_fused_score_rows, "glm_idx_fused_score_rows");
+    m.def("glm_idx_prefill_score", &glm_idx_prefill_score, "glm_idx_prefill_score");
+    m.def("glm_idx_topk", &glm_idx_topk, "glm_idx_topk");
+    m.def("glm_decode_state_set", &glm_decode_state_set, "glm_decode_state_set");
+    m.def("glm_decode_state_set_many", &glm_decode_state_set_many, "glm_decode_state_set_many");
+    m.def("glm_mla_attn_decode", &glm_mla_attn_decode, "glm_mla_attn_decode");
+    m.def("glm_mla_attn_decode_tiled", &glm_mla_attn_decode_tiled, "glm_mla_attn_decode_tiled");
+    m.def("glm_mla_attn_decode_llama", &glm_mla_attn_decode_llama, "glm_mla_attn_decode_llama");
+    m.def("glm_mla_attn_target_verify", &glm_mla_attn_target_verify, "glm_mla_attn_target_verify");
+    m.def("glm_mla_attn_target_verify_paged", &glm_mla_attn_target_verify_paged, "glm_mla_attn_target_verify_paged");
+    m.def("glm_mla_attn_target_verify_paged_graph", &glm_mla_attn_target_verify_paged_graph, "glm_mla_attn_target_verify_paged_graph");
 
     m.def("bighead_attn", &bighead_attn, "bighead_attn");
     m.def("bighead_attn_paged", &bighead_attn_paged, "bighead_attn_paged");
@@ -166,7 +248,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
 
     #include "libtorch/linear_bc.h"
     #include "libtorch/gated_delta_net_bc.h"
-    #include "libtorch/attention_bc.h"
     #include "libtorch/gated_rmsnorm_bc.h"
     #include "libtorch/mlp_bc.h"
     #include "libtorch/blocksparse_mlp_bc.h"

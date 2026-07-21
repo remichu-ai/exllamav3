@@ -1,0 +1,4 @@
+# Keep MLA attention evenly split across the first RTX 3090 TP pair.
+attn:
+  - {device: 4, first: 0, last: 32}
+  - {device: 5, first: 32, last: 64}

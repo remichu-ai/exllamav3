@@ -1,0 +1,28 @@
+# GLM-5.2 EXL3 2.25bpw matched-device TP + pipeline (TP+PP) topology.
+#
+# MTP-1 prototype: tensor-parallel the two matched RTX PRO 6000 Blackwell
+# (cuda:0/1) across layers [0,60), pipeline/layer-split the 5090/4090 tail.
+#
+# Rationale (MTP-0, 2026-07-01): decode is cuda:0/1-bound (~79% of leaf compute,
+# ~22.6 ms/tok) because it is memory-bandwidth-bound reading expert/MLP weights.
+# 2-way TP halves each 6000 Pro's per-layer weight read in parallel. NCCL
+# all_reduce latency between the Pros is ~10-15 us (measured), so the ~120
+# tiny per-token reductions cost only ~1.4 ms/tok (~3.5%) -- well inside the
+# ~11 ms projected weight-read saving.
+#
+# Launch with 4 GPUs visible (PCI order):
+#   CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0,5,6,2
+#     cuda:0 = RTX PRO 6000 Blackwell  (TP rank 0)
+#     cuda:1 = RTX PRO 6000 Blackwell  (TP rank 1)
+#     cuda:2 = RTX 5090                (pipeline)
+#     cuda:3 = RTX 4090                (pipeline + epilog)
+#
+# tp_backend MUST be nccl: the native SHM backend routes all_reduce through a
+# CPU helper (~80 us/op) which would cost ~10 ms/tok and kill the win.
+# moe_tensor_split: true -> tensor-split MoE channels (each Pro reads half the
+# expert weights) rather than expert parallelism, matching the BW-bound thesis.
+segments:
+  - {kind: tp, name: pros_tp, devices: [0, 1], layers: [0, 60], output_device: 0,
+     options: {tp_backend: nccl, moe_tensor_split: true}}
+  - {kind: ls, name: rtx5090, devices: [2], layers: [60, 70]}
+  - {kind: ls, name: rtx4090, devices: [3], layers: [70, 78], include_epilog: true}

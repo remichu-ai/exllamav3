@@ -1,0 +1,17 @@
+# GLM-5.2 EXL3 3.0bpw MUL1 128k production placement.
+#
+# The 256k-capacity transformer's 25/22/6/5/5/5/5/5 split fits sequential 128k
+# prefill, but the mandatory wavefront pipeline OOMs on the tail RTX 3090 even
+# after moving final norm + lm_head to cuda:0. Keep the validated 64k boundaries
+# through layer 69, then rebalance only the final nine layers from 4/5 to 5/4.
+# This leaves the failing tail at four while minimizing GPU-architecture/path
+# changes relative to the coherent 64k production topology.
+segments:
+  - {kind: ls, name: rtx6000_a, devices: [0], layers: [0, 26], include_epilog: true}
+  - {kind: ls, name: rtx6000_b, devices: [1], layers: [26, 50]}
+  - {kind: ls, name: rtx5090,   devices: [2], layers: [50, 56]}
+  - {kind: ls, name: rtx4090,   devices: [3], layers: [56, 61]}
+  - {kind: ls, name: rtx3090_a, devices: [4], layers: [61, 65]}
+  - {kind: ls, name: rtx3090_b, devices: [5], layers: [65, 69]}
+  - {kind: ls, name: rtx3090_c, devices: [6], layers: [69, 74]}
+  - {kind: ls, name: rtx3090_d, devices: [7], layers: [74, 78]}

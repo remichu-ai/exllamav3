@@ -1,0 +1,19 @@
+# EP3 x TP2 placement for MiniMax-M3 over 6 GPUs (Placement A from EP_TP_MOE_IMPLEMENTATION_PLAN.md).
+#
+#   6 GPUs = 3 expert-parallel groups x 2-way tensor parallel inside each expert group
+#
+# Device ids are CUDA ordinals in the active CUDA_VISIBLE_DEVICES group.
+# Routed expert intermediate_size = 3072, split into two 128-aligned channel halves of 1536.
+# Expert count = 128, split into three groups (uneven to stay 128-aligned per group is not required;
+# here we use the plan's 0..43 / 43..86 / 86..128 example).
+moe_ep_tp:
+  - {device: 0, expert_first: 0,  expert_last: 43,  channel_first: 0,    channel_last: 1536}
+  - {device: 1, expert_first: 0,  expert_last: 43,  channel_first: 1536, channel_last: 3072}
+
+  - {device: 2, expert_first: 43, expert_last: 86,  channel_first: 0,    channel_last: 1536}
+  - {device: 3, expert_first: 43, expert_last: 86,  channel_first: 1536, channel_last: 3072}
+
+  - {device: 4, expert_first: 86, expert_last: 128, channel_first: 0,    channel_last: 1536}
+  - {device: 5, expert_first: 86, expert_last: 128, channel_first: 1536, channel_last: 3072}
+attn: auto
+mlp: auto

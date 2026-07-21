@@ -47,13 +47,19 @@ def add_args(
     parser.add_argument("-or", "--override", type = str, help = "Tensor override spec (YAML)", default = None)
 
     parser.add_argument("-tp", "--tensor_parallel", action = "store_true", help = "Load model in Tensor-parallel mode, attempts to respect --gpu_split")
-    parser.add_argument("-tpb", "--tp_backend", type = str, help = "Tensor-parallel backend, either 'native' (default) or 'nccl'", default = "native")
+    parser.add_argument("-tpb", "--tp_backend", type = str, help = "Tensor-parallel backend: 'native' (default), 'nccl', or 'b12x_oneshot'", default = "native")
     parser.add_argument("-tp_attn", "--tp_max_parallelism_attn", type = int, help = "(TP) Maximum parallelism for attention layers", default = None)
     parser.add_argument("-tp_mlp", "--tp_max_parallelism_mlp", type = int, help = "(TP) Maximum parallelism for MLP layers", default = None)
     parser.add_argument("-tp_moe", "--tp_max_parallelism_moe", type = int, help = "(TP) Maximum parallelism for MoE layers", default = None)
     parser.add_argument("-tp_linear", "--tp_max_parallelism_linear", type = int, help = "(TP) Maximum parallelism for linear (output) layers", default = None)
     parser.add_argument("-tp_linear_attn", "--tp_max_parallelism_linear_attn", type = int, help = "(TP) Maximum parallelism for linear-attention layers", default = None)
     parser.add_argument("-tp_moe_ts", "--tp_moe_tensor_split", action = "store_true", help = "(TP) Use tensor split for MoE layers rather than expert parallelism")
+
+    parser.add_argument("-hpp", "--hybrid_pp_tp", action = "store_true", help = "Hybrid pipeline+tensor-parallel: TP2 fast pair for the first layers, layer-split overflow for the rest")
+    parser.add_argument("-hpp_pair", "--hybrid_tp_pair", type = str, help = "(Hybrid PP+TP) Two CUDA device ordinals forming the TP2 fast pair, e.g. 0,3", default = None)
+    parser.add_argument("-hpp_layers", "--hybrid_tp_layers", type = int, help = "(Hybrid PP+TP) Number of inner transformer layers in the TP2 region (rest overflows)", default = None)
+
+    parser.add_argument("-sty", "--segment_topology_yaml", type = str, help = "Segmented PP+TP topology YAML (interleaved whole-layer 'ls' and tensor-parallel 'tp' segments on disjoint device sets)", default = None)
 
     parser.add_argument("-swa_full", "--swa_full", action = "store_true", help = f"Use full cache for SWA layers. Default is recurrent mode with snapshots")
     parser.add_argument("-ambs", "--autosplit_max_batch_size", type = int, help = f"Max batch size to account for when loading in autosplit mode (default: {default_autosplit_max_batch_size})", default = default_autosplit_max_batch_size)
@@ -91,8 +97,6 @@ def add_args(
     if cache:
         parser.add_argument("-cs", "--cache_size", type = int, help = f"Total cache size in tokens, default: {default_cache_size}", default = default_cache_size)
         parser.add_argument("-cq", "--cache_quant", type = str, help = "Use quantized cache. Specify either kv_bits or k_bits,v_bits pair")
-        parser.add_argument("-cca", "--cache_compand_a", type = float, help = "Compand a value for simulated cache, default: 0.0", default = 0.0)
-
 
     if add_draft_model_args:
         parser.add_argument("-dm", "--draft_model_dir", type = str, help = "Path to draft model directory", default = None)
@@ -170,15 +174,13 @@ def init(
     def printp(p: bool, s: str):
         if p: print(s)
 
-    return_draft = "draft_model_dir" in args
+    return_draft = "draft_model_dir" in vars(args)
     draft_model_dir = args.draft_model_dir if return_draft else None
-    if "mtp" in args:
-        assert not (args.mtp and draft_model_dir), "Cannot specify both --mtp and --draft_model_dir"
-        if args.mtp:
-            args.draft_model_dir = draft_model_dir = args.model_dir
-        use_mtp = draft_model_dir and Path(args.model_dir).resolve() == Path(draft_model_dir).resolve()
-    else:
-        use_mtp = False
+    use_mtp_arg = vars(args).get("mtp", False)
+    assert not (use_mtp_arg and draft_model_dir), "Cannot specify both --mtp and --draft_model_dir"
+    if use_mtp_arg:
+        args.draft_model_dir = draft_model_dir = args.model_dir
+    use_mtp = draft_model_dir and Path(args.model_dir).resolve() == Path(draft_model_dir).resolve()
 
     # Config
     config = Config.from_directory(args.model_dir, layer_map = args.layer_map)
@@ -241,7 +243,6 @@ def init(
                 layer_type = CacheLayer_quant,
                 k_bits = k_bits,
                 v_bits = v_bits,
-                compand_a = args.cache_compand_a,
                 max_history = max_history,
                 max_batch_size = args.autosplit_max_batch_size,
             )
@@ -309,9 +310,17 @@ def init(
 
     # Load model
     printp(not quiet, f" -- Loading {args.model_dir}")
+    hybrid_tp_pair = None
+    if args.hybrid_pp_tp:
+        if args.hybrid_tp_pair is None or args.hybrid_tp_layers is None:
+            raise ValueError("--hybrid_pp_tp requires --hybrid_tp_pair and --hybrid_tp_layers")
+        hybrid_tp_pair = [int(part.strip()) for part in args.hybrid_tp_pair.split(",") if part.strip()]
+        if len(hybrid_tp_pair) != 2:
+            raise ValueError("--hybrid_tp_pair must specify exactly two devices, e.g. 0,3")
+    use_tensor_p = args.tensor_parallel or args.hybrid_pp_tp or bool(getattr(args, "segment_topology_yaml", None))
     model.load(
         use_per_device = split,
-        tensor_p = args.tensor_parallel,
+        tensor_p = use_tensor_p,
         progressbar = progress,
         tp_dev_limits = tp_dev_limits,
         tp_backend = args.tp_backend,
@@ -319,6 +328,10 @@ def init(
         tp_options = tp_options,
         max_batch_size = args.autosplit_max_batch_size,
         autosplit_no_forward = args.autosplit_no_forward,
+        hybrid_pp_tp = args.hybrid_pp_tp,
+        hybrid_tp_pair = hybrid_tp_pair,
+        hybrid_tp_layers = args.hybrid_tp_layers,
+        segment_topology_yaml = getattr(args, "segment_topology_yaml", None),
         **kwargs
     )
 

@@ -1,0 +1,7 @@
+# Native-backend control for the production-MUL1 medium26 TP2 scaling study.
+# This backend stages all-reduces through shared host memory; it is measured as
+# a frozen control, not assumed to be the production backend.
+segments:
+  - {kind: tp, name: medium26_tp2_native, devices: [0, 1], layers: [0, 26], output_device: 0,
+     options: {tp_backend: native, moe_tensor_split: true, placement_yaml: GLM/tp2_attn_equal.yaml},
+     include_epilog: true}

@@ -1,0 +1,11 @@
+# R2 rollback placement: production transformer split with final norm +
+# lm_head on the tail RTX 3090 (cuda:7).
+segments:
+  - {kind: ls, name: rtx6000_a, devices: [0], layers: [0, 26]}
+  - {kind: ls, name: rtx6000_b, devices: [1], layers: [26, 50]}
+  - {kind: ls, name: rtx5090,   devices: [2], layers: [50, 56]}
+  - {kind: ls, name: rtx4090,   devices: [3], layers: [56, 61]}
+  - {kind: ls, name: rtx3090_a, devices: [4], layers: [61, 65]}
+  - {kind: ls, name: rtx3090_b, devices: [5], layers: [65, 69]}
+  - {kind: ls, name: rtx3090_c, devices: [6], layers: [69, 73]}
+  - {kind: ls, name: rtx3090_d, devices: [7], layers: [73, 78], include_epilog: true}

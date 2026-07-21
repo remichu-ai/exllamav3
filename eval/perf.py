@@ -126,16 +126,14 @@ def main(args):
     if not args.skip_prefill:
         # Test prefill
         if not args.skip_warmup:
-            for _ in range(1):
-                measure_prefill(args, model, cache, warmup = True)
+            measure_prefill(args, model, cache, warmup = True)
         print(f"{col_yellow}Prefill:{col_default}")
         prefill_results = measure_prefill(args, model, cache)
         print()
 
     # Test generation
     if not args.skip_warmup:
-        for _ in range(1):
-            measure_generate(args, model, cache, warmup = True)
+        measure_generate(args, model, cache, warmup = True)
     print(f"{col_yellow}Generation{col_default}")
     generate_results = measure_generate(args, model, cache)
     print()

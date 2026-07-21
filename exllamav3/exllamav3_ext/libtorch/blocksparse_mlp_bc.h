@@ -106,5 +106,6 @@ py::class_<BC_BlockSparseMLP, std::shared_ptr<BC_BlockSparseMLP>>(m, "BC_BlockSp
     py::arg("act_relu2") = false
 )
 .def("run_bsz1", &BC_BlockSparseMLP::run_bsz1)
+.def("run_bsz1_capture", &BC_BlockSparseMLP::run_bsz1_capture)
 .def("run_single_expert", &BC_BlockSparseMLP::run_single_expert)
 .def("run_single_expert_dq", &BC_BlockSparseMLP::run_single_expert_dq);

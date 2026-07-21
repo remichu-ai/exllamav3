@@ -1,0 +1,3 @@
+# Medium10 single-segment topology (for F7 graph testing on single GPU)
+segments:
+  - {kind: ls, name: med10, devices: [0], layers: [0, 10], include_epilog: true}

@@ -2,6 +2,8 @@
 
 #include <ATen/Tensor.h>
 #include <vector>
+#include <cstdlib>
+#include <cstdint>
 #include <pybind11/pybind11.h>
 namespace py = pybind11;
 
@@ -36,6 +38,9 @@ struct BC_LinearEXL3
     bool mcg;
     bool mul1;
     at::Tensor xh;
+    bool use_gemv_bsz1;
+    bool use_gemv_m2;
+    bool use_gemv_m3;
 
     BC_LinearEXL3
     (
@@ -55,10 +60,23 @@ struct BC_LinearEXL3
         bias(std::move(_bias)),
         mcg(_mcg),
         mul1(_mul1),
-        xh(std::move(_xh))
+        xh(std::move(_xh)),
+        use_gemv_bsz1([]{
+            const char* e = std::getenv("EXL3_GEMV_BSZ1");
+            return e && e[0] != '0';
+        }()),
+        use_gemv_m2([]{
+            const char* e = std::getenv("EXL3_GEMV_M2");
+            return !e || e[0] != '0';
+        }()),
+        use_gemv_m3([]{
+            const char* e = std::getenv("EXL3_GEMV_M3");
+            return !e || e[0] != '0';
+        }())
     {}
 
     void run_gr(const at::Tensor& x, at::Tensor& y, Graph* graph);
     void run(const at::Tensor& x, at::Tensor& y);
     at::Tensor run_alloc(const at::Tensor& x, int64_t out_features, bool output_fp32);
+    uintptr_t xh_data_ptr() const { return reinterpret_cast<uintptr_t>(xh.data_ptr()); }
 };

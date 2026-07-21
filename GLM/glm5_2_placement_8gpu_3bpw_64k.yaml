@@ -1,0 +1,16 @@
+# GLM-5.2 EXL3 3.0bpw MUL1 64k placement.
+#
+# The 16k-balanced 25/24/7/5/4/4/4/5 split leaves only 76 MiB free on the
+# RTX 5090 with a 65,792-token cache and OOMs on a 64 MiB b12x extend output.
+# Move one layer from the 5090 to the first 96 GiB RTX PRO 6000, which has
+# enough weight/cache headroom. R2 also places final norm + lm_head on that
+# RTX PRO 6000; the transformer boundaries remain unchanged.
+segments:
+  - {kind: ls, name: rtx6000_a, devices: [0], layers: [0, 26], include_epilog: true}
+  - {kind: ls, name: rtx6000_b, devices: [1], layers: [26, 50]}
+  - {kind: ls, name: rtx5090,   devices: [2], layers: [50, 56]}
+  - {kind: ls, name: rtx4090,   devices: [3], layers: [56, 61]}
+  - {kind: ls, name: rtx3090_a, devices: [4], layers: [61, 65]}
+  - {kind: ls, name: rtx3090_b, devices: [5], layers: [65, 69]}
+  - {kind: ls, name: rtx3090_c, devices: [6], layers: [69, 73]}
+  - {kind: ls, name: rtx3090_d, devices: [7], layers: [73, 78]}

@@ -1,0 +1,14 @@
+# Exact same-process two-PRO expert-parallel island for the medium26 fixture.
+# The owner keeps all non-routed-MoE work and experts [0,128); the peer owns
+# routed experts [128,256). Requires GLM_MOE_EP_ISLAND=1.
+segments:
+  - kind: ep
+    name: medium26_ep_island
+    devices: [0, 1]
+    layers: [0, 26]
+    output_device: 0
+    include_epilog: true
+    options:
+      owner_device: 0
+      peer_device: 1
+      split_expert: 128

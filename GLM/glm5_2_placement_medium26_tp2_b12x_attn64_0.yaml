@@ -1,0 +1,6 @@
+# Diagnostic b12x one-shot TP2 placement: attention unsplit (64/0 heads via
+# GLM/tp2_attn_64_0.yaml), MoE tensor-split. See tp2_attn_64_0.yaml.
+segments:
+  - {kind: tp, name: medium26_tp2_b12x_attn64_0, devices: [0, 1], layers: [0, 26], output_device: 0,
+     options: {tp_backend: b12x_oneshot, moe_tensor_split: true, placement_yaml: GLM/tp2_attn_64_0.yaml},
+     include_epilog: true}

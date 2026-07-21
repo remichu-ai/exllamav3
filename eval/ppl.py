@@ -185,7 +185,7 @@ def main(args):
     if not args.hf:
         model, config, _, tokenizer = model_init.init(
             args,
-            override_dynamic_seq_len = 2048,
+            override_dynamic_seq_len = args.length,
             max_output_size = 2048,
             max_output_factor = 5,
         )
@@ -229,7 +229,8 @@ def main(args):
             free_mem()
 
         def forward_fn_hf(_model, _input_ids):
-            return _model.forward(_input_ids.to(_model.device))["logits"]
+            _input_ids = _input_ids.to(next(_model.parameters()).device)
+            return _model.forward(_input_ids)["logits"]
         forward_fn = forward_fn_hf
 
 

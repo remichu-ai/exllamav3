@@ -1,4 +1,80 @@
 
+# GLM-5.2 EXL3 fork
+
+This fork is maintained primarily to run EXL3-quantized **GLM-5.2**
+(`GlmMoeDsaForCausalLM`). It contains the EXLlamaV3 model support and native
+kernels used by the companion
+[vLLM EXL3 fork](https://github.com/remichu-ai/vllm/tree/glm52-share-cleanup/EXL3),
+which is the recommended serving path.
+
+For a reproducible deployment, use the published
+[`remichu/vllm-exl3`](https://hub.docker.com/r/remichu/vllm-exl3) image and the
+[Docker quick start](https://github.com/remichu-ai/vllm/blob/glm52-share-cleanup/EXL3/README.md#quick-start).
+The Docker image includes this extension, the vLLM plugin, and their validated
+dependencies. Model weights are mounted separately and are never stored in
+either source repository or baked into the image. The validated target
+checkpoint is published as
+[`remichu/GLM-5.2-exl3-3.1bpw`](https://huggingface.co/remichu/GLM-5.2-exl3-3.1bpw).
+The optional standalone MTP draft is published as
+[`remichu/GLM-5.2-MTP-exl3-4.0bpw`](https://huggingface.co/remichu/GLM-5.2-MTP-exl3-4.0bpw).
+
+## Fork scope and customizations
+
+The GLM-5.2 work in this branch includes:
+
+- `GlmMoeDsaForCausalLM` and checkpoint-owned NextN/MTP model definitions;
+- MLA and DSA indexer execution, sparse prefill/decode, graph-capturable indexer
+  scoring and top-k, and quantized MLA cache paths;
+- EXL3 linear, GEMV, and routed-MoE kernels used by GLM-5.2, including the
+  small-row verifier paths needed by speculative decoding;
+- heterogeneous layer-split, tensor-parallel, and expert-parallel plumbing for
+  consumer-GPU systems, including persistent transfers and CPU-bounce fallback
+  for GPU pairs without peer access;
+- target verification and the retained adaptive speculative controls; and
+- EXL3 tensor metadata consumed by the vLLM plugin for architecture-independent
+  layer dispatch. This is intended to make adding other EXL3 model families to
+  the plugin possible without model-name routing.
+
+Rejected and unqualified optimization branches have been removed from the
+runtime and extension build. The chronological measurements and negative
+results remain under [`GLM/`](GLM/README.md) so the same approaches are not
+reinvestigated. That directory is a research archive: many benchmark and probe
+scripts retain machine-specific paths and are not the public launch interface.
+
+## Validated scope
+
+- Linux x86-64, Python 3.12, CUDA 13.2, PyTorch 2.12.1, and Triton 3.7.1.
+- Native extension targets validated in the image: SM86, SM89, and SM120.
+- The measured production topology is an eight-GPU PP4/TP2 vLLM deployment;
+  other layouts require memory and partition retuning.
+- External FlashAttention is not required for the GLM-5.2 path. Its attention
+  uses the included Triton/custom CUDA paths. Some other architectures retained
+  from upstream can still use an optional compatible `flash-attn` package.
+- B12X is an optional external dependency for the accelerated multi-GPU paths
+  and is pinned by the vLLM Docker build. TileLang is a vLLM integration
+  dependency, not an EXLlamaV3 package dependency.
+
+To inspect or build this source directly:
+
+```sh
+git clone --branch glm52-public \
+  https://github.com/remichu-ai/exllamav3.git
+cd exllamav3
+
+# Create an environment and install PyTorch for your CUDA version first, then:
+uv venv --python 3.12
+source .venv/bin/activate
+uv pip install -r requirements.txt
+CUDA_HOME=/usr/local/cuda-13.2 MAX_JOBS=4 \
+  uv pip install --no-build-isolation -e .
+```
+
+Standalone multi-GPU experiments that enable a B12X backend also need the
+revision documented in the
+[validated vLLM environment](https://github.com/remichu-ai/vllm/blob/glm52-share-cleanup/EXL3/README.md#validated-platform).
+
+---
+
 # <img src="doc/cat.png" width="40"> ExLlamaV3
 
 ExLlamaV3 is an inference library for running local LLMs on modern consumer GPUs. Headline features:
@@ -31,6 +107,7 @@ The official and recommended backend server for ExLlamaV3 is [TabbyAPI](https://
 - **Gemma 3** (Gemma3ForCausalLM, Gemma3ForConditionalGeneration) *- multimodal*
 - **Gemma 4** (Gemma4ForConditionalGeneration, Gemma4UnifiedForConditionalGeneration) *- multimodal* (E2B/E4B currently not supported)
 - **GLM 4**, **GLM 4.5**, **GLM 4.5-Air**, **GLM 4.6** (Glm4ForCausalLM, Glm4MoeForCausalLM)
+- **GLM 5.2** (GlmMoeDsaForCausalLM) *- this fork's primary target*
 - **GLM 4.1V**, **GLM 4.5V** (Glm4vForConditionalGeneration, Glm4vMoeForConditionalGeneration) *- multimodal*
 - **GPT-OSS** (GptOssForCausalLM)
 - **HyperCLOVAX** (HyperCLOVAXForCausalLM, HCXVisionV2ForCausalLM) *- multimodal*
@@ -94,17 +171,18 @@ Note that the PyPi package does not contain a prebuilt extension and requires th
 
 ### Method 3: Building from source
 
-Before building, make sure you have an appropriate version of Torch installed. Install a `flash-attn-2` wheel, e.g. from [here](https://mjunya.com/flash-attention-prebuild-wheels/). 
+Before building, make sure you have an appropriate version of Torch installed.
+FlashAttention 2 is optional; the built-in Triton attention kernels are used
+when it is unavailable. The legacy `SlidingAttention` and `DFlashAttention`
+paths retained on this GLM branch still require a compatible `flash-attn`
+wheel when those model families are selected.
 
 On Windows, you should also make sure you have the `triton-windows` package installed. ExLlamaV3 may work without it, but many things will work suboptimally.   
 
 ```sh
-# Clone the repo
-git clone https://github.com/turboderp-org/exllamav3
+# Clone the GLM-5.2 fork
+git clone --branch glm52-public https://github.com/remichu-ai/exllamav3.git
 cd exllamav3
-
-# (Optional) switch to dev branch for latest in-progress features
-git checkout dev
 
 # Install requirements (make sure you install Torch separately)
 pip install -r requirements.txt

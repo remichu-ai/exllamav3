@@ -1,0 +1,18 @@
+{
+  "model_id": "UCloud-org/GLM-5.2-FP8-DFlash",
+  "local_path": "/home/remichu/gallama/models/GLM-5.2-FP8-DFlash",
+  "downloaded_artifact": "model.safetensors",
+  "model_safetensors_sha256": "4801e62be0c6a4a0f82093c7b1158b8d7dd78d28c0892b48361a6965b6cef2a2",
+  "tokenizer_json_sha256": "19e773648cb4e65de8660ea6365e10acca112d42a854923df93db4a6f333a82d",
+  "total_parameters": 3727762048,
+  "excluded_attached_target_parameters": 1903165440,
+  "independent_drafter_parameters": 1824596608,
+  "excluded_tensors": [
+    "embed_tokens.weight",
+    "lm_head.weight"
+  ],
+  "target_layer_ids_checkpoint": [1, 20, 38, 56, 75],
+  "target_state_module_indices_exllamav3": [1, 20, 38, 56, 75],
+  "block_size": 16,
+  "audited_at": "2026-07-11T13:15:29+08:00"
+}

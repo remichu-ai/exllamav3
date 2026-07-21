@@ -6,6 +6,7 @@
 #include "../util.h"
 #include "../hgemm.cuh"
 #include "../quant/exl3_gemm.cuh"
+#include "../quant/exl3_gemv.cuh"
 #include "../add.cuh"
 
 void BC_LinearFP16::run_gr(const at::Tensor& x, at::Tensor& y, Graph* graph)
@@ -33,9 +34,21 @@ void BC_LinearFP16::run(const at::Tensor& x, at::Tensor& y)
 
 void BC_LinearEXL3::run_gr(const at::Tensor& x, at::Tensor& y, Graph* graph)
 {
-    if (x.numel() == x.size(-1))
+    int64_t rows = x.numel() / x.size(-1);
+    if (rows == 1)
     {
-        exl3_gemm_gr(x, trellis, y, suh, xh, svh, -1, mcg, mul1, 0, graph);
+        if (use_gemv_bsz1)
+            exl3_gemv(x, trellis, y, suh, xh, svh, mcg, mul1, graph);
+        else
+            exl3_gemm_gr(x, trellis, y, suh, xh, svh, -1, mcg, mul1, 0, graph);
+    }
+    else if (rows == 2 && K == 8 && use_gemv_bsz1 && use_gemv_m2)
+    {
+        exl3_gemv(x, trellis, y, suh, xh, svh, mcg, mul1, graph);
+    }
+    else if (rows == 3 && (K == 6 || K == 8) && use_gemv_m3)
+    {
+        exl3_gemv(x, trellis, y, suh, xh, svh, mcg, mul1, graph);
     }
     else
     {

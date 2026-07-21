@@ -17,6 +17,18 @@ namespace cg = cooperative_groups;
 #include "../avx2_target.h"
 #include "all_reduce_cpu_avx2.h"
 
+// Round FP32 -> BF16 to nearest-even. Upstream's pack sites below use
+// `+0x8000u`-then-truncate, which is round-half-up (rounds ties away from
+// zero) rather than IEEE 754 round-to-nearest-even. The difference only
+// appears on exact ties, but the systematic upward bias accumulates over
+// recurrent scans and outlier-heavy models. Match CUDA's native
+// __float2bfloat16 (RNE) and the AVX-512 BF16 CPU path (also RNE), so the
+// GPU pack path is internally consistent with the CPU reduce path.
+__device__ __forceinline__ uint32_t fp32_bits_to_bf16_rne(uint32_t bits)
+{
+    return (bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16;
+}
+
 // Schedule CPU reduce job. Called by master device proces in all_reduce_cpu and assumes all
 // CUDA streams have kernels scheduled at the same time
 void push_reduce_job
@@ -158,12 +170,13 @@ __device__ __forceinline__ void arc_wire_send(const uint8_t* src8, const uint8_t
         uint2* dst = (uint2*) dst8;
         while (src + lane < src_end)
         {
-            // Round FP32 -> BF16 to nearest (see cooperative kernel)
+            // Round FP32 -> BF16 to nearest-even (see fp32_bits_to_bf16_rne above);
+            // round-half-up via +0x8000u is biased on exact ties
             uint4 v = src[lane];
             uint2 pack
             {
-                ((v.y + 0x8000u) & 0xffff0000u) | ((v.x + 0x8000u) >> 16),
-                ((v.w + 0x8000u) & 0xffff0000u) | ((v.z + 0x8000u) >> 16)
+                (fp32_bits_to_bf16_rne(v.y) << 16) | fp32_bits_to_bf16_rne(v.x),
+                (fp32_bits_to_bf16_rne(v.w) << 16) | fp32_bits_to_bf16_rne(v.z)
             };
             dst[lane] = pack;
             src += stride;
@@ -192,10 +205,11 @@ __device__ __forceinline__ void arc_wire_send(const uint8_t* src8, const uint8_t
             half4 h = src[lane];
             float4 f{ __half2float(h.x.x), __half2float(h.x.y), __half2float(h.y.x), __half2float(h.y.y) };
             uint4 v{ __float_as_uint(f.x), __float_as_uint(f.y), __float_as_uint(f.z), __float_as_uint(f.w) };
+            // Round FP32 -> BF16 to nearest-even (see fp32_bits_to_bf16_rne above)
             uint2 pack
             {
-                ((v.y + 0x8000u) & 0xffff0000u) | ((v.x + 0x8000u) >> 16),
-                ((v.w + 0x8000u) & 0xffff0000u) | ((v.z + 0x8000u) >> 16)
+                (fp32_bits_to_bf16_rne(v.y) << 16) | fp32_bits_to_bf16_rne(v.x),
+                (fp32_bits_to_bf16_rne(v.w) << 16) | fp32_bits_to_bf16_rne(v.z)
             };
             dst[lane] = pack;
             src += stride;

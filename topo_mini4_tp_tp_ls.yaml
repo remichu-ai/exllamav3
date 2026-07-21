@@ -1,0 +1,30 @@
+# MiniMax-M3 mini4 sandwich model: TWO TP2 segments + single-device layer-split tail.
+# Phase 3 Option 2a validation: multiple concurrent TP segments, each output device a real spawned worker so the
+# main process holds no process-group rank. Devices are disjoint per segment (no GPU reuse).
+#   segment front: tp layers [0,1) on [0,1], output_device 0  (RTX 6000 + 3090)
+#   segment mid:   tp layers [1,2) on [2,3], output_device 2  (4090 + RTX 6000)
+#   segment tail:  ls layers [2,4) + epilog on [4]            (5090)
+segments:
+  - kind: tp
+    name: front
+    devices: [0, 1]
+    layers: [0, 1]
+    output_device: 0
+    options:
+      moe_tensor_split: true
+      tp_backend: native
+      tp_dev_limits: {attn: 4, moe: 6, mlp: 4, linear: 4}
+  - kind: tp
+    name: mid
+    devices: [2, 3]
+    layers: [1, 2]
+    output_device: 2
+    options:
+      moe_tensor_split: true
+      tp_backend: native
+      tp_dev_limits: {attn: 4, moe: 6, mlp: 4, linear: 4}
+  - kind: ls
+    name: tail
+    devices: [4]
+    layers: [2, 4]
+    include_epilog: true

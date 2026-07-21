@@ -6,6 +6,7 @@
 #include "../util.h"
 #include "../hgemm.cuh"
 #include "../quant/exl3_gemm.cuh"
+#include "../quant/exl3_gemv.cuh"
 #include "../activation.cuh"
 #include "../add.cuh"
 
@@ -18,16 +19,27 @@ void BC_GatedMLP::run_bsz1_gr
     Graph* graph
 )
 {
-    if (gu_ptrs_trellis)
+    if (use_gemv_bsz1 && gate && up)
+    {
+        // GEMV path: two sequential exl3_gemv calls (gate + up) instead of the
+        // fused exl3_mgemm_gr. Each writes into its own row of gu.
+        at::Tensor g = gu.select(0, 0).unsqueeze(0);
+        at::Tensor u = gu.select(0, 1).unsqueeze(0);
+        exl3_gemv(x, gate->trellis, g, gate->suh, gate->xh, gate->svh,
+                  gate->mcg, gate->mul1, graph);
+        exl3_gemv(x, up->trellis, u, up->suh, up->xh, up->svh,
+                  up->mcg, up->mul1, graph);
+    }
+    else
     {
         exl3_mgemm_gr
         (
             x,
-            gu_ptrs_trellis.value(),
+            gu_ptrs_trellis,
             gu,
-            gu_ptrs_suh.value(),
+            gu_ptrs_suh,
             guh,
-            gu_ptrs_svh.value(),
+            gu_ptrs_svh,
             {},
             {},
             gu_K,
@@ -39,13 +51,6 @@ void BC_GatedMLP::run_bsz1_gr
             0,
             graph
         );
-    }
-    else
-    {
-        at::Tensor g2 = gu.select(0, 0);
-        at::Tensor u2 = gu.select(0, 1);
-        gate->run_gr(x, g2, graph);
-        up->run_gr(x, u2, graph);
     }
 
     at::Tensor g = gu.select(0, 0).unsqueeze(0);
@@ -61,6 +66,15 @@ void BC_GatedMLP::run_bsz1_gr
     down->run_gr(a, d, graph);
 }
 
+void BC_GatedMLP::run_bsz1_capture
+(
+    const at::Tensor& x,
+    at::Tensor& d
+)
+{
+    c10::cuda::CUDAGuard device_guard(x.device());
+    run_bsz1_gr(x, d, nullptr);
+}
 void BC_GatedMLP::run_bsz1
 (
     const at::Tensor& x,
@@ -85,25 +99,41 @@ void BC_GatedMLP::run_bsz1
         }
 
         std::vector<PPTR> args;
-        if (gu_ptrs_trellis)
+        if (use_gemv_bsz1)
         {
-            args.emplace_back(GP_mgemm_A, (void*) x.data_ptr());
+            args = std::vector<PPTR>
+            {
+                // gate exl3_gemv: patch input Hadamard A, then skip gemv + output Hadamard
+                // (gu is persistent). Each exl3_gemv records three graph groups.
+                PPTR(GP_gemm_A,             (void*) x.data_ptr()),
+                PPTR(GP_end,                nullptr),
+                PPTR(GP_end,                nullptr),
+                PPTR(GP_end,                nullptr),
+
+                // up exl3_gemv: same as gate
+                PPTR(GP_gemm_A,             (void*) x.data_ptr()),
+                PPTR(GP_end,                nullptr),
+                PPTR(GP_end,                nullptr),
+                PPTR(GP_end,                nullptr),
+
+                // activation group (g/u/a are persistent), then down input Hadamard
+                // group (a/xh are persistent)
+                PPTR(GP_end,                nullptr),
+                PPTR(GP_end,                nullptr),
+
+                // down exl3_gemv: patch gemv C and both in-place output Hadamard pointers
+                PPTR(GP_gemm_C,             (void*) d.data_ptr()),
+                PPTR(GP_gemm_C,             (void*) d.data_ptr()),
+                PPTR(GP_gemm_C,             (void*) d.data_ptr())
+            };
         }
         else
         {
-            // The gate/up GEMMs record their own GP_gemm_C sites ahead of the down projection's;
-            // patch them with their (static) values so the site walk stays aligned and the final
-            // GP_gemm_C entry binds to the down projection
-            args.emplace_back(GP_gemm_A, (void*) x.data_ptr());
-            args.emplace_back(GP_gemm_C, (void*) gu.select(0, 0).data_ptr());
-            args.emplace_back(GP_gemm_A, (void*) x.data_ptr());
-            args.emplace_back(GP_gemm_C, (void*) gu.select(0, 1).data_ptr());
-        }
-        args.emplace_back(GP_gemm_C, (void*) d.data_ptr());
-        if (down->bias)
-        {
-            args.emplace_back(GP_add_x, (void*) d.data_ptr());
-            args.emplace_back(GP_add_z, (void*) d.data_ptr());
+            args = std::vector<PPTR>
+            {
+                PPTR(GP_mgemm_A,            (void*) x.data_ptr()),
+                PPTR(GP_gemm_C,             (void*) d.data_ptr())
+            };
         }
 
         graph_bsz1.launch(args, stream);

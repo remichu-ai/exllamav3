@@ -1,0 +1,5 @@
+# Exact two-Pro NCCL tensor-parallel placement for the production-MUL1 medium26 fixture.
+segments:
+  - {kind: tp, name: medium26_tp2, devices: [0, 1], layers: [0, 26], output_device: 0,
+     options: {tp_backend: nccl, moe_tensor_split: true, placement_yaml: GLM/tp2_attn_equal.yaml},
+     include_epilog: true}

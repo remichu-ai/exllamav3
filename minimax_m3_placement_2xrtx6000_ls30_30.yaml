@@ -1,0 +1,11 @@
+# Exact MiniMax-M3 layer-split placement for two equal 96 GiB GPUs.
+segments:
+  - kind: ls
+    name: front
+    devices: [0]
+    layers: [0, 30]
+  - kind: ls
+    name: tail
+    devices: [1]
+    layers: [30, 60]
+    include_epilog: true

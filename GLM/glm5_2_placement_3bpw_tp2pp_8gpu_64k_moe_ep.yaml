@@ -1,0 +1,11 @@
+# Same 64k hybrid topology as glm5_2_placement_3bpw_tp2pp_8gpu_64k.yaml,
+# but use expert parallelism for routed MoE instead of channel tensor split.
+segments:
+  - {kind: tp, name: rtx6000_tp_moe_ep, devices: [0, 1], layers: [0, 48], output_device: 0,
+     options: {tp_backend: nccl, moe_tensor_split: false, placement_yaml: GLM/tp2_attn_equal.yaml}}
+  - {kind: ls, name: rtx5090,   devices: [2], layers: [48, 54]}
+  - {kind: ls, name: rtx4090,   devices: [3], layers: [54, 59]}
+  - {kind: ls, name: rtx3090_a, devices: [4], layers: [59, 64]}
+  - {kind: ls, name: rtx3090_b, devices: [5], layers: [64, 69]}
+  - {kind: ls, name: rtx3090_c, devices: [6], layers: [69, 73]}
+  - {kind: ls, name: rtx3090_d, devices: [7], layers: [73, 78], include_epilog: true}

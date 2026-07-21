@@ -76,12 +76,15 @@ class SMProducer:
         nbytes = tensor.element_size() * tensor.numel()
         nbytes_align = (nbytes + 127) // 128 * 128
 
-        # Fall back on slow sharing if buffer too small
+        # Fall back on slower torch shared-memory export if the arena is too small. Keep this CPU-only: sending a
+        # CUDA tensor object through multiprocessing triggers CUDA IPC unpickling in the worker, which is not
+        # permitted in this runtime.
         if self.next_offset + nbytes_align >= self.buffer_size:
-            tensor.share_memory_()
+            shared_tensor = tensor.detach().cpu().contiguous() if tensor.is_cuda else tensor
+            shared_tensor.share_memory_()
             return {
                 "method": "share_memory",
-                "shared_tensor": tensor,
+                "shared_tensor": shared_tensor,
             }
 
         # Allocate space

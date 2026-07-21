@@ -89,6 +89,7 @@ struct BC_BlockSparseMLP
     std::vector<at::Tensor> out_d_single;
 
     bool use_mgemm;
+    bool use_gemv_bsz1;
 
     Graph graph_bsz1;
     Graph graph_single[TEMP_ROWS_GRAPH];
@@ -157,6 +158,14 @@ struct BC_BlockSparseMLP
     );
 
     void run_bsz1
+    (
+        const at::Tensor& y,
+        at::Tensor& selected_experts,
+        at::Tensor& routing_weights
+    );
+
+
+    void run_bsz1_capture
     (
         const at::Tensor& y,
         at::Tensor& selected_experts,

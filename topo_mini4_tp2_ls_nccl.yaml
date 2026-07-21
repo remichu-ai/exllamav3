@@ -1,0 +1,17 @@
+# MiniMax-M3 mini4 sandwich: single TP2 front + ls tail, NCCL backend.
+# NCCL single-TP reference for comparing against the NCCL multi-TP topology (same backend).
+segments:
+  - kind: tp
+    name: front
+    devices: [0, 1]
+    layers: [0, 2]
+    output_device: 0
+    options:
+      moe_tensor_split: true
+      tp_backend: nccl
+      tp_dev_limits: {attn: 4, moe: 6, mlp: 4, linear: 4}
+  - kind: ls
+    name: tail
+    devices: [2]
+    layers: [2, 4]
+    include_epilog: true

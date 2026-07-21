@@ -119,6 +119,16 @@ void cpu_reduce_parallel
 }
 
 AVX2_TARGET
+inline __m256i fp32_to_bf16_rne(__m256 value)
+{
+    __m256i bits = _mm256_castps_si256(value);
+    const __m256i one = _mm256_set1_epi32(1);
+    const __m256i bias = _mm256_set1_epi32(0x7fff);
+    __m256i retained_lsb = _mm256_and_si256(_mm256_srli_epi32(bits, 16), one);
+    return _mm256_srli_epi32(_mm256_add_epi32(bits, _mm256_add_epi32(bias, retained_lsb)), 16);
+}
+
+AVX2_TARGET
 inline void do16(uint16_t* __restrict ap, const uint16_t* __restrict bp)
 {
     // Load 16 BF16 from A and B
@@ -140,10 +150,9 @@ inline void do16(uint16_t* __restrict ap, const uint16_t* __restrict bp)
     __m256 s_lo = _mm256_add_ps(_mm256_castsi256_ps(a_lo32), _mm256_castsi256_ps(b_lo32));
     __m256 s_hi = _mm256_add_ps(_mm256_castsi256_ps(a_hi32), _mm256_castsi256_ps(b_hi32));
 
-    // Round back to BF16 (nearest; plain truncation is biased toward zero)
-    const __m256i rnd = _mm256_set1_epi32(0x8000);
-    __m256i u_lo = _mm256_srli_epi32(_mm256_add_epi32(_mm256_castps_si256(s_lo), rnd), 16);
-    __m256i u_hi = _mm256_srli_epi32(_mm256_add_epi32(_mm256_castps_si256(s_hi), rnd), 16);
+    // Round back to BF16 (nearest-even; plain truncation is biased)
+    __m256i u_lo = fp32_to_bf16_rne(s_lo);
+    __m256i u_hi = fp32_to_bf16_rne(s_hi);
 
     // Pack per-lane, then fix the lane ordering:
     __m256i packed = _mm256_packus_epi32(u_lo, u_hi);
@@ -158,7 +167,7 @@ inline void do16(uint16_t* __restrict ap, const uint16_t* __restrict bp)
     _mm256_storeu_si256((__m256i*)ap, out);
 }
 
-// A += B (BF16), in-place, round-toward-zero. Assumes count % 32 == 0.
+// A += B (BF16), in-place, round-to-nearest-even. Assumes count % 32 == 0.
 AVX2_TARGET
 inline void bf16_add_inplace_avx2
 (

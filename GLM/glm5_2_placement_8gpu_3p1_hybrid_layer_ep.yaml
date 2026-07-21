@@ -1,0 +1,35 @@
+# Experimental layer + whole-expert topology for the completed eight-GPU rig.
+# Expected visible order:
+#   cuda:0 RTX 5090, cuda:1-2 RTX PRO 6000, cuda:3 RTX 4090,
+#   cuda:4-7 RTX 3090.
+#
+# The hacked-driver 5090<->PRO links advertise peer access but failed the
+# real-weight copy-integrity probe. Keep that island on explicit pinned-host
+# staging. The four-3090 island passed the same gate with native P2P.
+segments:
+  - kind: ep
+    name: sm120_attention_pro_experts
+    devices: [0, 1, 2]
+    layers: [0, 50]
+    output_device: 0
+    options:
+      owner_device: 0
+      peer_devices: [1, 2]
+      expert_partition_widths: [0, 128, 128]
+      force_cpu_bounce: true
+
+  - kind: ls
+    name: rtx4090_layers
+    devices: [3]
+    layers: [50, 55]
+
+  - kind: ep
+    name: sm86_attention_expert_group
+    devices: [4, 5, 6, 7]
+    layers: [55, 78]
+    output_device: 4
+    include_epilog: true
+    options:
+      owner_device: 4
+      peer_devices: [5, 6, 7]
+      expert_partition_widths: [48, 70, 69, 69]

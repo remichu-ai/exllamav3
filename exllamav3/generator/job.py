@@ -1,4 +1,5 @@
 from __future__ import annotations
+import os
 import torch
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
@@ -17,6 +18,7 @@ from ..util.tensor import SeqTensor
 from ..tokenizer import MMEmbedding
 from functools import lru_cache
 from ..util import profile_opt
+from .minimax_m3_env import apply_minimax_m3_env_params
 
 # Convert list of strings to UTF32 format to pass by reference to partial matching function
 @lru_cache(100)
@@ -60,6 +62,8 @@ class Job:
         embeddings: list[MMEmbedding] | None = None,
         max_rq_tokens: int | None = None,
         stop_on_loop: tuple[int, int] = None,
+        use_prompt_cache: bool = True,
+        use_partial_prompt_cache: bool = True,
         rq_state: dict | None = None,
         **kwargs
     ):
@@ -133,6 +137,13 @@ class Job:
             Tuple of (window_size: int, min_reps: int), or None. If enabled, generation will end if the last
             window_size tokens sampled make up >= min_reps consecutive instances of a looping string.
 
+        :param use_prompt_cache:
+            If False, do not reuse previously cached full prompt pages for this job. Existing K/V pages are still
+            used within the job itself.
+
+        :param use_partial_prompt_cache:
+            If False, do not copy partial-page prompt prefixes from previously cached K/V pages.
+
         :param rq_state:
             Internal, passed when job requeues itself
 
@@ -203,6 +214,8 @@ class Job:
             self.rng = random.Random() if seed is None else random.Random(seed)
         self.orig_max_rq_tokens = max_rq_tokens
         self.max_rq_tokens = max_rq_tokens
+        self.use_prompt_cache = use_prompt_cache
+        self.use_partial_prompt_cache = use_partial_prompt_cache
 
         # Output options
         self.decode_special_tokens = decode_special_tokens
@@ -263,6 +276,7 @@ class Job:
         self.draft_stats = []
         self.cached_pages = 0
         self.cached_tokens = 0
+        self.kv_ram_pages = rq_state.get("kv_ram_pages", 0)
         self.is_finished = False
         self.non_sequential_pages = 0
         self.total_pages = 0
@@ -542,6 +556,7 @@ class Job:
                         up.clear()
 
                     # Update the hash
+                    page.prev_hash = last_hash
                     page.update_hash(new_hash)
 
                 # Allow completing the final page without starting a new one (for requeue)
@@ -625,16 +640,28 @@ class Job:
 
             if emit_eos:
                 self.is_finished = True
+                prompt_tokens = len(self.sequences[0].input_ids)
+                cached_tokens = (self.cached_pages * PAGE_SIZE + self.cached_tokens) // len(self.sequences)
+                kv_ram_pages = self.kv_ram_pages // len(self.sequences)
                 r.update({
                     "full_completion": self.full_completion,
                     "new_tokens": self.rq_new_tokens + self.new_tokens,
-                    "prompt_tokens": len(self.sequences[0].input_ids),
+                    "prompt_tokens": prompt_tokens,
                     "time_enqueued": self.time_enqueued,
                     "time_prefill": self.time_prefill,
                     "time_generate": self.time_generate,
                     "cached_pages": self.cached_pages // len(self.sequences),
-                    "cached_tokens": (self.cached_pages * PAGE_SIZE + self.cached_tokens) // len(self.sequences),
+                    "cached_tokens": cached_tokens,
+                    "kv_ram_pages": kv_ram_pages,
+                    "kv_ram_tokens": kv_ram_pages * PAGE_SIZE,
                 })
+                if self.pagetable.trace is not None:
+                    r["paged_cache_trace"] = self.pagetable.trace.finish_request(
+                        self.serial_number,
+                        prompt_tokens,
+                        cached_tokens,
+                        self.time_prefill,
+                    )
                 if self.generator.draft_model or self.generator.ngram_match_min:
                     r.update({
                         "accepted_draft_tokens": self.accepted_draft_tokens,
@@ -890,6 +917,7 @@ class Job:
             "time_enqueued": self.time_enqueued,
             "time_prefill": self.time_prefill,
             "time_generate": self.time_generate,
+            "kv_ram_pages": self.kv_ram_pages,
             "rq_new_tokens": self.new_tokens - 1,
             "sam": self.sam,
             "draft_ema": self.draft_ema,
@@ -915,6 +943,8 @@ class Job:
             embeddings = self.embeddings,
             max_rq_tokens = self.orig_max_rq_tokens,
             stop_on_loop = self.stop_on_loop,
+            use_prompt_cache = self.use_prompt_cache,
+            use_partial_prompt_cache = self.use_partial_prompt_cache,
             rq_state = rq_state,
         )
 
@@ -969,7 +999,10 @@ class Job:
         all_unique_pages = 0
         for seq in self.sequences:
             unique_hashes, unique_pages = seq.prepare(self.prefix_token is not None, self.max_rq_tokens)
-            if self.generator.mtp_draft:
+            if not self.use_prompt_cache:
+                seq.max_cached_pages = 0
+                all_unique_pages += unique_pages + len(seq.page_hashes)
+            elif self.generator.mtp_draft:
                 seq.max_cached_pages = max(0, (len(seq.sequence_ids) - 2) // PAGE_SIZE)
                 cached_hashes = seq.page_hashes[:seq.max_cached_pages]
                 omitted_pages = len(seq.page_hashes) - len(cached_hashes)
@@ -1030,6 +1063,234 @@ class Job:
         return new_pages
 
 
+    def _try_prefill_pipeline(self, results: list) -> bool:
+        """
+        F7 pipelined prefill fast path. Returns True if it handled prefill for
+        this iteration (caller returns early), False to fall back to the
+        sequential per-chunk loop.
+
+        Conditions (any miss -> fallback):
+          - exactly one sequence, not yet prefilled
+          - no recurrent state, no draft/MTP/dflash, no multimodal embeddings
+          - model is segmented (loaded_segmented) with LS-only segments
+          - every remaining chunk is page-aligned and a multiple of PAGE_SIZE
+            except the final chunk (which may be a partial tail page)
+          - no partial-page prefix reuse that changes prefill_start mid-path
+        """
+        model = self.generator.model
+
+        # Basic single-sequence / no-draft / segmented checks.
+        if len(self.sequences) != 1:
+            return False
+        seq = self.sequences[0]
+        if seq.prefill_complete:
+            return False
+        if self.recurrent_state is not None:
+            return False
+        if self.generator.recurrent_cache is not None:
+            return False
+        # GLM MTP target-prefill pipeline capture (opt-in). The dominant MTP
+        # TTFT cost is the target forward running without the F7 wavefront
+        # chunk-overlap (not the draft head; see
+        # GLM/MTP_PREFILL_PIPELINE_DESIGN_2026-07-09.md). When this flag is set
+        # the pipeline is allowed for MTP and the final segment runs the full
+        # epilog to capture the carry hidden. The cheap draft-head prefill runs
+        # after the pipeline (see below).
+        mtp_capture = (
+            os.environ.get("GLM_MTP_PREFILL_PIPELINE", "0") == "1"
+            and self.generator.mtp_draft
+            and not self.generator.mtp_force_reject
+        )
+        if not mtp_capture:
+            if self.generator.draft_model is not None:
+                return False
+            if self.generator.mtp_draft:
+                return False
+            if self.generator.dflash_draft:
+                return False
+            if self.embeddings:
+                return False
+        if not getattr(model, "loaded_segmented", False):
+            return False
+        # LS-only topology (no TP segments). The wavefront scheduler does not
+        # handle TP context install/restore across streams.
+        if any(seg.kind == "tp" for seg in model.segments):
+            return False
+
+        max_chunk = self.generator.max_chunk_size
+        # Align chunk boundary to PAGE_SIZE (same as the sequential path).
+        chunk_step = (max_chunk // PAGE_SIZE) * PAGE_SIZE
+        if chunk_step <= 0:
+            return False
+
+        # Collect all remaining uncached chunks. Mirror the sequential path's
+        # prefix-skip logic: advance past fully-cached leading pages, then stop
+        # at the first page that needs compute.
+        prompt_end = len(seq.sequence_ids) - 1
+        prefill_start = seq.kv_position
+
+        # Skip fully-cached leading pages (kv_position == PAGE_SIZE).
+        p0_start = prefill_start // PAGE_SIZE
+        for local_idx in range(p0_start, len(seq.allocated_pages)):
+            page = seq.allocated_pages[local_idx]
+            if page.kv_position == PAGE_SIZE:
+                prefill_start = (local_idx + 1) * PAGE_SIZE
+                seq.kv_position = prefill_start
+                self.cached_pages += 1
+                page.can_revert = False
+            else:
+                break
+
+        if prefill_start >= prompt_end:
+            seq.prefill_complete = True
+            return True
+
+        # Build the chunk list. Each chunk is [prefill_start_c, prefill_end_c).
+        # The final chunk may be a partial tail page; intermediate chunks must
+        # be page-aligned multiples of chunk_step.
+        chunk_input_ids = []
+        chunk_params = []
+        chunk_ranges = []  # (start, end) per chunk for page bookkeeping
+        cs = prefill_start
+        while cs < prompt_end:
+            ce = min(cs + chunk_step, prompt_end)
+            # Intermediate (non-final) chunks must land on a PAGE boundary so
+            # the page-hash bookkeeping after prefill stays consistent with the
+            # sequential path. If the next boundary would overshoot prompt_end,
+            # this becomes the final partial chunk.
+            if ce < prompt_end:
+                ce = (ce // PAGE_SIZE) * PAGE_SIZE
+            if ce <= cs:
+                ce = min(cs + PAGE_SIZE, prompt_end)
+            prefill_ids = seq.sequence_ids.torch_slice(cs, ce)
+            params_c = {
+                "attn_mode": "flash_attn",
+                "block_table": seq.block_index_tensor,
+                "cache": self.generator.cache,
+                "cache_seqlens": torch.tensor([cs], dtype=torch.int32),
+                "recurrent_states": None,
+                "indexed_embeddings": None,
+                "inv_freq": self.alt_rope_freqs,
+            }
+            apply_minimax_m3_env_params(params_c)
+            if self.generator.glm_paged_indexer_cache:
+                params_c["glm_paged_indexer_cache"] = True
+                if getattr(self.generator, "glm_deferred_indexer_page_write", False):
+                    params_c["glm_paged_indexer_deferred_write"] = True
+            if mtp_capture:
+                # Capture the post-final-norm hidden (carry state) per chunk and
+                # trim the lm_head to the last token. The pipeline's eager final
+                # segment runs the full epilog to populate params_c["export_states"].
+                params_c.update(self.generator.draft_model.draft_verifier_params)
+                params_c["last_tokens_only"] = 1
+            chunk_input_ids.append(prefill_ids)
+            chunk_params.append(params_c)
+            chunk_ranges.append((cs, ce))
+            cs = ce
+
+        if not chunk_input_ids:
+            seq.prefill_complete = True
+            return True
+
+        # Single chunk: the pipeline has no overlap to exploit; still run via
+        # the model path for consistency, but one chunk == sequential cost.
+        # (Keep it in the pipeline path so the codepath is exercised.)
+
+        # Submit all chunks to the wavefront pipeline.
+        model.prefill_pipeline(chunk_input_ids, chunk_params, mtp_capture=mtp_capture)
+
+        if mtp_capture:
+            # Run the (cheap, ~0.8%) draft-head prompt prefill after the pipeline,
+            # mirroring the sequential MTP path's per-chunk carry chaining. The
+            # target's post-final-norm hidden per chunk was captured by the eager
+            # final segment into chunk_params[c]["export_states"].
+            final_dev = None
+            for _seg in model.segments:
+                if _seg.is_last:
+                    final_dev = torch.device(_seg.devices[0])
+                    break
+            if final_dev is not None:
+                torch.cuda.synchronize(final_dev)
+            for c in range(len(chunk_input_ids)):
+                _exp = chunk_params[c].get("export_states")
+                _target_hidden = _exp[-1] if _exp else None
+                if _target_hidden is None:
+                    continue
+                _carry = seq.mtp_carry_hidden
+                if _carry is None:
+                    _carry = torch.zeros_like(_target_hidden[:, :1, :])
+                if _carry.device != _target_hidden.device:
+                    _carry = _carry.to(_target_hidden.device)
+                _shifted = torch.cat((_carry, _target_hidden[:, :-1, :]), dim = 1)
+                seq.mtp_carry_hidden = self.generator.capture_mtp_target_hidden(
+                    self, _target_hidden[:, -1:, :])
+                self.mtp_last_hidden = seq.mtp_carry_hidden
+                _cs_c = chunk_ranges[c][0]
+                self.generator.draft_model.prefill(
+                    input_ids = chunk_input_ids[c],
+                    params = {
+                        "target_hidden": _shifted,
+                        "attn_mode": "flash_attn",
+                        "block_table": seq.block_index_tensor,
+                        "cache": self.generator.draft_cache,
+                        "cache_seqlens": torch.tensor([_cs_c], dtype = torch.int32),
+                        "indexed_embeddings": self.embeddings,
+                    },
+                )
+
+        # ---- page / kv_position bookkeeping (mirrors the sequential path) ----
+        # All chunks ran; update every touched page's metadata in order.
+        first_chunk_start = chunk_ranges[0][0]
+        last_chunk_end = chunk_ranges[-1][1]
+        seq.kv_position = last_chunk_end
+
+        p0 = first_chunk_start // PAGE_SIZE
+        p1 = (last_chunk_end + PAGE_SIZE - 1) // PAGE_SIZE
+        p2 = min(p1 + 1, len(seq.allocated_pages))
+        for local_idx in range(p0, p2):
+            page = seq.allocated_pages[local_idx]
+            # Aggregate kv_position across all chunks that touched this page.
+            page_kv = 0
+            for (pf_a, pf_b) in chunk_ranges:
+                pf_a_page = max(local_idx * PAGE_SIZE, pf_a)
+                pf_b_page = min(local_idx * PAGE_SIZE + PAGE_SIZE, pf_b)
+                if pf_b_page > pf_a_page:
+                    page_kv = min(
+                        max(pf_b_page - local_idx * PAGE_SIZE, page_kv),
+                        PAGE_SIZE,
+                    )
+                    # Copy the token range for this chunk into the page sequence.
+                    pfp_a = pf_a_page - local_idx * PAGE_SIZE
+                    pfp_b = pf_b_page - local_idx * PAGE_SIZE
+                    page.sequence[:, pfp_a:pfp_b].copy_(
+                        seq.sequence_ids.torch_slice(pf_a_page, pf_b_page)
+                    )
+            if page_kv > 0:
+                page.kv_position = page_kv
+                page.prev_hash = None if local_idx == 0 else \
+                    seq.allocated_pages[local_idx - 1].phash
+                page.can_revert = False
+
+        progress = last_chunk_end - first_chunk_start
+        if seq.kv_position >= len(seq.sequence_ids) - 1:
+            seq.prefill_complete = True
+
+        if progress:
+            r = {
+                "job": self,
+                "stage": "prefill",
+                "eos": False,
+                "curr_progress": sum(s.kv_position for s in self.sequences),
+                "max_progress": sum(len(s.sequence_ids) - 1 for s in self.sequences),
+                "serial": self.serial_number,
+            }
+            if self.identifier is not None:
+                r.update({"identifier": self.identifier})
+            results.append(r)
+
+        return True
+
+
     def prefill(self, results: list):
         """
         Run prompt prefill chunks for already allocated cache pages.
@@ -1039,11 +1300,27 @@ class Job:
         model forward passes for uncached chunks, updating page hashes as pages become complete, and stashing
         recurrent checkpoints when applicable. It emits progress events but does not sample new completion tokens.
         """
-
         if self.time_first_prefill is None:
             self.time_first_prefill = time.time()
 
+        # GLM_MTP_PREFILL_PROFILE=1: per-chunk wall breakdown of the sequential
+        # prefill path (target forward + draft-head prefill). Disabled by default.
+        _pf = os.environ.get("GLM_MTP_PREFILL_PROFILE", "0") == "1"
+
+        def _sync_all():
+            for _d in range(torch.cuda.device_count()):
+                torch.cuda.synchronize(_d)
+
         progress = 0
+
+        # F7: pipelined prefill fast path. When enabled and all conditions are
+        # met, collect every remaining page-aligned chunk for the single active
+        # prefill sequence and submit them together to the model's wavefront
+        # pipeline so segments overlap across chunks. See GLM/F7_handover.md.
+        if os.environ.get("GLM_PREFILL_PIPELINE", "0") == "1":
+            handled = self._try_prefill_pipeline(results)
+            if handled:
+                return
 
         for seq in self.sequences:
             if seq.prefill_complete:
@@ -1094,7 +1371,8 @@ class Job:
             # since the recurrent checkpoint will always be on a page boundary
             p0 = prefill_start // PAGE_SIZE
             p1 = prefill_end // PAGE_SIZE
-            if prefill_start == p0 * PAGE_SIZE and self.generator.recurrent_cache is None:
+            if self.use_prompt_cache and self.use_partial_prompt_cache and \
+                    prefill_start == p0 * PAGE_SIZE and self.generator.recurrent_cache is None:
                 prev_hash = None if p0 == 0 else seq.allocated_pages[p0 - 1].phash
                 best_match = 0
                 best_match_page = None
@@ -1159,17 +1437,6 @@ class Job:
                         ext_prefill_end += 1
                     prefill_ids = seq.sequence_ids.torch_slice(prefill_start, ext_prefill_end)
 
-                # If the chunk starts inside a multimodal span (an atomic MM prefill re-feeds the
-                # extension processed by the previous chunk), tell the span builder how far the
-                # span extends before the chunk, so non-causal attention windows cover the whole
-                # span rather than just the in-chunk suffix
-                mm_span_prefix = 0
-                if self.embeddings:
-                    pp = prefill_start
-                    while pp > 0 and seq.multimodal_mask[pp - 1]:
-                        mm_span_prefix += 1
-                        pp -= 1
-
                 params = {
                     "attn_mode": "flash_attn",
                     "block_table": seq.block_index_tensor,
@@ -1178,17 +1445,33 @@ class Job:
                     "recurrent_states": [self.recurrent_state] if self.recurrent_state is not None else None,
                     "indexed_embeddings": self.embeddings,
                     "inv_freq": self.alt_rope_freqs,
-                    "mm_span_prefix": mm_span_prefix,
                 }
-                if self.generator.draft_model:
+                apply_minimax_m3_env_params(params)
+                if self.generator.glm_paged_indexer_cache:
+                    params["glm_paged_indexer_cache"] = True
+                    if getattr(self.generator, "glm_deferred_indexer_page_write", False):
+                        params["glm_paged_indexer_deferred_write"] = True
+                mtp_force_reject = self.generator.mtp_force_reject
+                if self.generator.draft_model and not mtp_force_reject:
                     params.update(self.generator.draft_model.draft_verifier_params)
-                if self.generator.mtp_draft:
+                if _pf:
+                    _sync_all()
+                    _t_target = time.perf_counter()
+                if self.generator.mtp_draft and not mtp_force_reject:
                     # MTP needs the target's post-final-norm state for every prompt token.
                     # Normal prefill stops at the last cache-writing layer, before final norm.
                     params["last_tokens_only"] = 1
                     self.generator.model.forward(input_ids = prefill_ids, params = params)
                 else:
                     self.generator.model.prefill(input_ids = prefill_ids, params = params)
+                if _pf:
+                    _sync_all()
+                    if getattr(self, "_mtp_prefill_profile", None) is None:
+                        self._mtp_prefill_profile = {
+                            "chunks": 0, "target_fwd_ms": 0.0, "draft_prefill_ms": 0.0,
+                        }
+                    self._mtp_prefill_profile["target_fwd_ms"] += (time.perf_counter() - _t_target) * 1000.0
+                    self._mtp_prefill_profile["chunks"] += 1
 
                 if self.generator.dflash_draft:
                     self.generator.draft_model.update_kv_from_target(
@@ -1199,17 +1482,32 @@ class Job:
                             "cache_seqlens": params["cache_seqlens"],
                         }
                     )
-                elif self.generator.draft_model:
+                elif self.generator.draft_model and not mtp_force_reject:
                     if self.generator.mtp_draft:
                         target_hidden = params.get("export_states")[-1]
                         carry_hidden = seq.mtp_carry_hidden
                         if carry_hidden is None:
                             carry_hidden = torch.zeros_like(target_hidden[:, :1, :])
+                        # target_hidden lands on the target's output device, but
+                        # capture_mtp_target_hidden stores the carry on the draft
+                        # device. Across multi-chunk prefills the two can differ,
+                        # so align them before the cat. The draft head consumes
+                        # shifted_hidden, so build it on the target device here;
+                        # the draft forward's prepare_inputs moves it to the
+                        # draft device.
+                        if carry_hidden.device != target_hidden.device:
+                            carry_hidden = carry_hidden.to(target_hidden.device)
                         shifted_hidden = torch.cat((carry_hidden, target_hidden[:, :-1, :]), dim = 1)
-                        seq.mtp_carry_hidden = target_hidden[:, -1:, :].clone()
+                        seq.mtp_carry_hidden = self.generator.capture_mtp_target_hidden(
+                            self,
+                            target_hidden[:, -1:, :],
+                        )
                         self.mtp_last_hidden = seq.mtp_carry_hidden
                     else:
                         shifted_hidden = None
+                    if _pf:
+                        _sync_all()
+                        _t_draft = time.perf_counter()
                     self.generator.draft_model.prefill(
                         input_ids = prefill_ids,
                         params = {
@@ -1219,8 +1517,11 @@ class Job:
                             "cache": self.generator.draft_cache,
                             "cache_seqlens": torch.tensor([prefill_start], dtype = torch.int32),
                             "indexed_embeddings": self.embeddings if self.generator.mtp_draft else None,
-                        }
+                        },
                     )
+                    if _pf:
+                        _sync_all()
+                        self._mtp_prefill_profile["draft_prefill_ms"] += (time.perf_counter() - _t_draft) * 1000.0
 
                 # Atomic MM prefill may have extended the forward pass past prefill_end, advancing any
                 # recurrent state beyond the chunk boundary. The extension is processed again by the
@@ -1253,6 +1554,28 @@ class Job:
                 if recurrent_last_page:
                     self.maybe_stash_recurrent(self.generator.recurrent_cache, PAGE_SIZE)
 
+        if _pf and not getattr(self, "_mtp_prefill_profile_reported", False) and \
+                all(seq.prefill_complete for seq in self.sequences):
+            self._mtp_prefill_profile_reported = True
+            prof = getattr(self, "_mtp_prefill_profile", None)
+            if prof and self.time_first_prefill is not None:
+                prompt_tokens = sum(len(seq.sequence_ids) - 1 for seq in self.sequences)
+                prefill_wall_ms = (time.time() - self.time_first_prefill) * 1000.0
+                tgt = prof["target_fwd_ms"]
+                drf = prof["draft_prefill_ms"]
+                chunks = prof["chunks"]
+                other = prefill_wall_ms - tgt - drf
+                pct = lambda v: f"{v / prefill_wall_ms * 100:.1f}%" if prefill_wall_ms > 0 else "n/a"
+                print(
+                    f"[mtp_prefill_profile] seq_tokens={prompt_tokens} chunks={chunks} "
+                    f"mtp_draft={self.generator.mtp_draft} "
+                    f"prefill_wall_ms={prefill_wall_ms:.1f} "
+                    f"target_fwd_ms={tgt:.1f}({pct(tgt)}) "
+                    f"draft_prefill_ms={drf:.1f}({pct(drf)}) "
+                    f"other_ms={other:.1f}({pct(other)})",
+                    flush=True,
+                )
+
 
         if progress:
             r = {
@@ -1279,7 +1602,11 @@ class Job:
 
         for seq in self.sequences:
             allocated_pages, cached_pages, non_sequential_pages, stashed_recurrent_state = \
-                seq.allocate_pages(self.pagetable, self.generator.recurrent_cache)
+                seq.allocate_pages(
+                    self.pagetable,
+                    self.generator.recurrent_cache,
+                    trace_request_id=self.serial_number,
+                )
 
             self.recurrent_state = None
             if self.generator.recurrent_cache is not None:
@@ -1294,6 +1621,9 @@ class Job:
 
             # Metrics
             self.cached_pages += cached_pages
+            admission = self.pagetable.last_host_admission
+            if admission is not None:
+                self.kv_ram_pages += int(admission.get("restored_pages", 0))
             self.total_pages += allocated_pages
             self.non_sequential_pages += non_sequential_pages
 

@@ -1,13 +1,43 @@
 from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections import deque
+from contextlib import nullcontext
+from dataclasses import dataclass
 from typing import Type
 import torch
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from ..model import Model, Config
     from ..modules import Attention
+from ..constants import PAGE_SIZE
 import weakref
+
+
+@dataclass(frozen = True)
+class CachePageTensor:
+    """Description of one canonical tensor slice stored in a physical cache page."""
+
+    name: str
+    dtype: torch.dtype
+    shape: tuple[int, ...]
+    num_bytes: int
+
+
+@dataclass
+class CachePagePayload:
+    """Host-owned canonical tensors for a batch of complete physical pages."""
+
+    schema: tuple[CachePageTensor, ...]
+    page_count: int
+    tensors: dict[str, torch.Tensor]
+
+    @property
+    def num_bytes(self) -> int:
+        return sum(tensor.numel() * tensor.element_size() for tensor in self.tensors.values())
+
+    def release(self):
+        self.tensors.clear()
+
 
 class CacheLayer(ABC):
     """
@@ -56,26 +86,34 @@ class CacheLayer(ABC):
         pass
 
     @abstractmethod
-    def update_kv_direct(
-        self,
-        cache_seqlens: torch.Tensor,
-        block_table: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        length: int
-    ):
-        # Write new contiguous K/V rows (bsz, length, kv_heads, head_dim) into the paged cache
-        # at positions cache_seqlens..+length, without materializing full dequantized layers in
-        # the case of a quantized cache
-        pass
-
-    @abstractmethod
     def copy_page(self, source: CacheLayer, from_page: int, to_page: int, num_tokens: int):
         pass
 
     @abstractmethod
     def get_tensors(self):
         pass
+
+    def page_schema(self) -> tuple[CachePageTensor, ...]:
+        """Return the complete canonical payload for one physical page."""
+        raise NotImplementedError(f"{type(self).__name__} does not define a cache page schema")
+
+    def export_pages(
+        self,
+        page_indices: list[int] | tuple[int, ...] | torch.Tensor,
+        pin_memory: bool = True,
+        stream: torch.cuda.Stream | None = None,
+    ) -> CachePagePayload:
+        """Copy complete physical pages into an owning host payload."""
+        raise NotImplementedError(f"{type(self).__name__} does not support page export")
+
+    def import_pages(
+        self,
+        page_indices: list[int] | tuple[int, ...] | torch.Tensor,
+        payload: CachePagePayload,
+        stream: torch.cuda.Stream | None = None,
+    ):
+        """Restore complete pages from a host payload into physical page slots."""
+        raise NotImplementedError(f"{type(self).__name__} does not support page import")
 
     @abstractmethod
     def storage_size(self):
@@ -88,6 +126,129 @@ class CacheLayer(ABC):
     @abstractmethod
     def tp_export(self, plan):
         pass
+
+    @abstractmethod
+    def get_kv_alloc_placeholder(self):
+        # Used by layersplit loader to simulate dequant overhead, if any. Returns a reference to hold while
+        # inference is simulated, or None for unquantized cache
+        pass
+
+    def _page_schema_from_tensors(
+        self,
+        named_tensors: tuple[tuple[str, torch.Tensor | None], ...],
+    ) -> tuple[CachePageTensor, ...]:
+        """Build and validate a page schema against the layer's canonical tensors."""
+        tensors = [(name, tensor) for name, tensor in named_tensors if tensor is not None and tensor.numel()]
+        canonical = self.get_tensors()
+        assert len({name for name, _ in tensors}) == len(tensors), \
+            "page schema tensor names must be unique"
+        assert len({id(tensor) for _, tensor in tensors}) == len(tensors), \
+            "page schema must not enumerate a cache tensor more than once"
+        assert len(tensors) == len(canonical) and \
+            {id(tensor) for _, tensor in tensors} == {id(tensor) for tensor in canonical}, \
+            "page schema must enumerate every canonical cache tensor exactly once"
+
+        schema = []
+        for name, tensor in tensors:
+            assert tensor.ndim >= 1 and tensor.shape[0] == self.max_num_tokens // PAGE_SIZE, \
+                f"cache tensor {name!r} is not indexed by physical page"
+            shape = tuple(int(dim) for dim in tensor.shape[1:])
+            num_bytes = int(tensor[0].numel() * tensor.element_size())
+            schema.append(CachePageTensor(name, tensor.dtype, shape, num_bytes))
+        return tuple(schema)
+
+    def _normalize_page_indices(
+        self,
+        page_indices: list[int] | tuple[int, ...] | torch.Tensor,
+    ) -> torch.Tensor:
+        indices = torch.as_tensor(page_indices, dtype = torch.long, device = "cpu").reshape(-1)
+        assert indices.numel() > 0, "at least one physical page is required"
+        assert torch.unique(indices).numel() == indices.numel(), \
+            "physical page indices must be unique"
+        num_pages = self.max_num_tokens // PAGE_SIZE
+        assert bool(torch.all((indices >= 0) & (indices < num_pages))), \
+            f"physical page index outside [0, {num_pages})"
+        return indices
+
+    def _export_pages_from_tensors(
+        self,
+        named_tensors: tuple[tuple[str, torch.Tensor | None], ...],
+        page_indices: list[int] | tuple[int, ...] | torch.Tensor,
+        pin_memory: bool,
+        stream: torch.cuda.Stream | None,
+    ) -> CachePagePayload:
+        schema = self._page_schema_from_tensors(named_tensors)
+        tensors = {name: tensor for name, tensor in named_tensors if tensor is not None and tensor.numel()}
+        indices_cpu = self._normalize_page_indices(page_indices)
+        devices = {tensor.device for tensor in tensors.values()}
+        assert len(devices) == 1, "one cache layer must reside on one device"
+        device = next(iter(devices))
+        use_stream = stream if device.type == "cuda" else None
+        if use_stream is not None:
+            assert use_stream.device == device, "transfer stream must use the cache layer device"
+            use_stream.wait_stream(torch.cuda.current_stream(device))
+
+        host_tensors = {}
+        stream_context = torch.cuda.stream(use_stream) if use_stream is not None else nullcontext()
+        with stream_context:
+            indices = indices_cpu.to(device = device, non_blocking = pin_memory)
+            for spec in schema:
+                source = tensors[spec.name]
+                selected = source.index_select(0, indices)
+                host = torch.empty(
+                    selected.shape,
+                    dtype = selected.dtype,
+                    device = "cpu",
+                    pin_memory = pin_memory,
+                )
+                host.copy_(selected, non_blocking = pin_memory and device.type == "cuda")
+                host_tensors[spec.name] = host
+
+        if device.type == "cuda":
+            (use_stream or torch.cuda.current_stream(device)).synchronize()
+        return CachePagePayload(schema, int(indices_cpu.numel()), host_tensors)
+
+    def _import_pages_to_tensors(
+        self,
+        named_tensors: tuple[tuple[str, torch.Tensor | None], ...],
+        page_indices: list[int] | tuple[int, ...] | torch.Tensor,
+        payload: CachePagePayload,
+        stream: torch.cuda.Stream | None,
+    ):
+        schema = self._page_schema_from_tensors(named_tensors)
+        assert payload.schema == schema, "host page schema does not match the destination cache layer"
+        assert set(payload.tensors) == {spec.name for spec in schema}, \
+            "host payload must contain every canonical cache tensor exactly once"
+        indices_cpu = self._normalize_page_indices(page_indices)
+        assert payload.page_count == indices_cpu.numel(), \
+            "host payload page count does not match destination page count"
+
+        tensors = {name: tensor for name, tensor in named_tensors if tensor is not None and tensor.numel()}
+        devices = {tensor.device for tensor in tensors.values()}
+        assert len(devices) == 1, "one cache layer must reside on one device"
+        device = next(iter(devices))
+        use_stream = stream if device.type == "cuda" else None
+        if use_stream is not None:
+            assert use_stream.device == device, "transfer stream must use the cache layer device"
+            use_stream.wait_stream(torch.cuda.current_stream(device))
+
+        stream_context = torch.cuda.stream(use_stream) if use_stream is not None else nullcontext()
+        with stream_context:
+            indices = indices_cpu.to(device = device, non_blocking = True)
+            for spec in schema:
+                source = payload.tensors[spec.name]
+                assert source.device.type == "cpu", "page payload tensors must reside in host memory"
+                assert source.dtype == spec.dtype, f"host payload dtype mismatch for {spec.name}"
+                assert tuple(source.shape) == (payload.page_count, *spec.shape), \
+                    f"host payload shape mismatch for {spec.name}"
+                staged = source.to(
+                    device = device,
+                    non_blocking = source.is_pinned() and device.type == "cuda",
+                )
+                tensors[spec.name].index_copy_(0, indices, staged)
+
+        if device.type == "cuda":
+            (use_stream or torch.cuda.current_stream(device)).synchronize()
 
 
 class Cache:
@@ -133,6 +294,7 @@ class Cache:
         self.model = model
         self.config = model.config
         self.max_num_tokens = max_num_tokens
+        self.host_page_stores = weakref.WeakSet()
 
         from .fp16 import CacheLayer_fp16
         self.layer_type = layer_type or CacheLayer_fp16
@@ -144,8 +306,14 @@ class Cache:
         self.layers = {}
         for attn in cl:
             for instance in self.model.get_layer_instances(attn.layer_idx):
+                layer_kwargs = dict(kwargs)
+                if self.config.architecture == "GlmMoeDsaForCausalLM":
+                    layer_kwargs["paged_indexer"] = max_batch_size > 1
                 self.layers[instance] = \
-                    self.layer_type(self.config, attn, id(self), self.max_num_tokens, **kwargs)
+                    self.layer_type(
+                        self.config, attn, id(self), self.max_num_tokens,
+                        **layer_kwargs,
+                    )
 
         # Attach recurrent (SWA/linear-attn) layers
         self.num_slots = max_batch_size
@@ -198,6 +366,8 @@ class Cache:
         if model is None:
             model = self.model
 
+        self.close_host_page_stores()
+
         del model.cache_weakrefs[id(self)]
 
         cl = model.get_cache_layers()
@@ -212,6 +382,12 @@ class Cache:
                 layer = self.recurrent_layers[instance]
                 module.recurrent_layers.remove(layer)
         self.recurrent_instances = {}
+
+
+    def close_host_page_stores(self):
+        """Drain host-cache transfers before cache tensors can be freed."""
+        for store in list(self.host_page_stores):
+            store.close()
 
 
     def get_layer(
@@ -249,25 +425,6 @@ class Cache:
         return self.layers[idx, instance].update_kv(cache_seqlens, block_table, k, v, length)
 
 
-    def update_layer_direct(
-        self,
-        idx: int,
-        cache_seqlens: torch.Tensor,
-        block_table: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        length: int,
-        instance = None,
-    ):
-        """
-        Write new contiguous K/V rows (bsz, length, kv_heads, head_dim) into the cache at positions
-        cache_seqlens..+length. Unlike get_layer/update_layer, a quantized cache quantizes the new
-        rows in place and never materializes full dequantized layer tensors.
-        """
-        instance = instance or 0
-        return self.layers[idx, instance].update_kv_direct(cache_seqlens, block_table, k, v, length)
-
-
     def copy_page(
         self,
         target: Cache,
@@ -295,6 +452,20 @@ class Cache:
         for layer in self.layers.values():
             tensors += layer.get_tensors()
         return tensors
+
+
+    def page_schema(self) -> dict[tuple[int, int], tuple[CachePageTensor, ...]]:
+        """Return the canonical one-page payload for every allocated cache layer."""
+        return {instance: layer.page_schema() for instance, layer in self.layers.items()}
+
+
+    def page_size(self) -> int:
+        """Return exact canonical bytes in one full physical page across all layers."""
+        return sum(
+            tensor.num_bytes
+            for layer_schema in self.page_schema().values()
+            for tensor in layer_schema
+        )
 
 
     def alloc_state(self, layer_instance, device: torch.Device):

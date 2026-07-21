@@ -1,6 +1,7 @@
 #pragma once
 
 #include <ATen/Tensor.h>
+#include "../graph.cuh"
 
 void had_r_128
 (
@@ -8,7 +9,10 @@ void had_r_128
     const at::Tensor& output,
     const c10::optional<at::Tensor>& pre_scale,
     const c10::optional<at::Tensor>& post_scale,
-    const float scale
+    const float scale,
+    Graph* graph = nullptr,
+    int input_param_id = GP_end,
+    int output_param_id = GP_end
 );
 
 void had_r_128_dual

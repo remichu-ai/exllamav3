@@ -1,0 +1,26 @@
+{
+  "repo_id": "siro1/glm-5.2-dspark-preview",
+  "revision": "7ff03018b3a443bfb9fca166739bd5f37ee5908b",
+  "local_source": "/mnt/nvme2n1/gallama2/models/GLM-5.2-dspark-preview-epoch6",
+  "model_safetensors_bytes": 7614140882,
+  "model_safetensors_sha256": "bc3a11bf983a9ae73a9fd69a4b899551942bb70db5bbe2e4204c71918d747fbf",
+  "training": {
+    "epoch": 6,
+    "global_step": 183080,
+    "verifier": "nvidia/GLM-5.2-NVFP4",
+    "block_size": 16,
+    "proposal_count": 15,
+    "target_layer_ids": [8, 23, 39, 55, 70]
+  },
+  "source_tensor_count": 64,
+  "source_parameter_count": 3807067009,
+  "quantization_policy": {
+    "backbone_and_fc": "EXL3 8-bit MUL1",
+    "lm_head": "EXL3 8-bit MUL1 via head_bits",
+    "embed_tokens": "BF16 embedding lookup for the correctness-first artifact",
+    "markov_w1": "BF16 embedding lookup; current ExLlamaV3 Embedding has no EXL3 quantization scheme",
+    "markov_w2": "raw checkpoint BF16 tensor; deliberately outside EXL3 allocation",
+    "norms": "BF16",
+    "confidence_head": "raw checkpoint BF16 weight and bias; executed in fixed-depth shadow mode"
+  }
+}

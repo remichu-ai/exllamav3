@@ -34,6 +34,7 @@ parser.add_argument("-ss", "--shard_size", type = int, help = "Max shard size in
 parser.add_argument("-b", "--bits", type = float, help = "Bits per weight")
 parser.add_argument("-hb", "--head_bits", type = int, default = None, help = "Bits per weight, output (head) layer, default: 6")
 parser.add_argument("-mb", "--mtp_bits", type = int, default = None, help = "Bits per weight, MTP layers, default: 4")
+parser.add_argument("-ib", "--indexer_bits", type = int, default = None, help = "Bits per weight, DSA indexer layers, default: 6")
 parser.add_argument("-hq", "--hq", action = "store_true", help = "Increase bitrate of select layers for supported models (MoE mostly)")
 parser.add_argument("-resume", "--resume", action = "store_true", help = "Resume interrupted job from working directory")
 parser.add_argument("-cr", "--cal_rows", type = int, help = "Calibration data size, rows, default: 250")
@@ -44,7 +45,7 @@ parser.add_argument("-v", "--verbose", action = "store_true", help = "Verbose mo
 parser.add_argument("-d", "--devices", type = str, default = "0", help = "List of devices to use for quantization, e.g. --devices 0,1,2")
 parser.add_argument("-dr", "--device_ratios", type = str, default = "", help = "Split ratio for devices, e.g. --device_ratio 2,2,4")
 parser.add_argument("-img", "--image_dump", action = "store_true", help = "Save model tensors as images (saved to working directory)")
-parser.add_argument("-cb", "--codebook", type = str, default = "mul1", help = "Codebook: mul1 (default), mcg or 3inst")
+parser.add_argument("-cb", "--codebook", type = str, default = None, help = "Codebook for new models: mul1 (default), mcg or 3inst")
 parser.add_argument("-pm", "--parallel_mode", action = "store_true", help = "When possible, use new parallel mode for small tensors (MoE layers especially)")
 
 group = parser.add_mutually_exclusive_group()
@@ -111,6 +112,36 @@ def save_tensor(tensor, filename: str, args):
         }, path)
 
 
+_MINIMAX_M3_ARCHS = {
+    "MiniMaxM3SparseForConditionalGeneration",
+    "MiniMaxM3SparseForCausalLM",
+}
+_MINIMAX_M3_ESCORE_SUFFIX = ".block_sparse_moe.e_score_correction_bias"
+
+
+def apply_minimax_m3_escore_export_fix(q_tensors: dict, config) -> int:
+    if config.architecture not in _MINIMAX_M3_ARCHS:
+        return 0
+
+    fixed = 0
+    for key in list(q_tensors.keys()):
+        if not key.endswith(_MINIMAX_M3_ESCORE_SUFFIX):
+            continue
+
+        source_tensor = config.stc.get_tensor(
+            key,
+            torch.device("cpu"),
+            optional = True,
+            allow_bf16 = True,
+        )
+        if source_tensor is None:
+            continue
+
+        q_tensors[key] = source_tensor.bfloat16().half().contiguous()
+        fixed += 1
+
+    return fixed
+
 def prepare_env(args):
     qtensors_dir = os.path.join(args["work_dir"], "qtensors")
     ckpt_dir = os.path.join(args["work_dir"], "ckpt")
@@ -130,12 +161,14 @@ def prepare(args) -> (dict, dict, bool, str):
         return None, None, False, "Specify either --in_dir to start a new job or --resume to resume an interrupted job"
     if not args.out_dir and not args.resume:
         return None, None, False, "Must specify --out_dir or --resume"
-    if args.codebook not in ["mcg", "mul1", "3inst"]:
+    if args.codebook is not None and args.codebook not in ["mcg", "mul1", "3inst"]:
         return None, None, False, "Codebook must be 'mcg', 'mul1' or '3inst'"
     if args.bits is not None and (args.bits > 8 or args.bits < 1):
         return None, None, False, "--bits must be between 1 and 8"
     if args.head_bits is not None and (args.head_bits > 8 or args.head_bits < 1) and args.head_bits != 16:
         return None, None, False, "--head_bits must be between 1 and 8, or 16"
+    if args.indexer_bits is not None and (args.indexer_bits > 8 or args.indexer_bits < 1) and args.indexer_bits != 16:
+        return None, None, False, "--indexer_bits must be between 1 and 8, or 16"
 
     in_args = { "work_dir": args.work_dir }
     if args.resume:
@@ -172,6 +205,7 @@ def prepare(args) -> (dict, dict, bool, str):
         ("bits", False, None),
         ("head_bits", False, 6),
         ("mtp_bits", False, 4),
+        ("indexer_bits", False, 6),
         ("hq", False, False),
         ("cal_rows", False, 250),
         ("cal_cols", False, 2048),
@@ -206,7 +240,7 @@ def prepare(args) -> (dict, dict, bool, str):
     print(f"    Output directory: {in_args['out_dir']}")
     print(f"    Working directory: {in_args['work_dir']}")
     print(f"    Calibration size: {in_args['cal_rows']} rows, {in_args['cal_cols']} columns")
-    print(f"    Target bitrate: {in_args['bits']} (decoder), {in_args['head_bits']} (head)")
+    print(f"    Target bitrate: {in_args['bits']} (decoder), {in_args['head_bits']} (head), {in_args['indexer_bits']} (indexer)")
     print(f"    Output scales: " + {True: "always", False: "never", None: "auto"}[in_args["apply_out_scales"]])
     print(f"    Codebook: {in_args['codebook']}")
 
@@ -538,7 +572,7 @@ def main(args, job_state):
     # Get quantization strategy for model @bitrate
     print(" -- Deciding quantization strategy")
     hq = args["hq"]
-    strategy, final_bpw = create_q_strategy(model, mtp_model, config, args["bits"], args["head_bits"], args["mtp_bits"], hq)
+    strategy, final_bpw = create_q_strategy(model, mtp_model, config, args["bits"], args["head_bits"], args["mtp_bits"], args["indexer_bits"], hq)
     args["final_bits"] = round(final_bpw, 2)
     print(" -- Quantization strategy, summary:")
     print(print_strategy(strategy))
@@ -568,7 +602,8 @@ def main(args, job_state):
             print(f" -- Loading unquantized module: {module.key}" + slice_str)
             module.load(
                 torch.device("cpu") if module.caps.get("prefer_cpu") else device,
-                load_slice = current_slice if slicing else None
+                load_slice = current_slice if slicing else None,
+                for_conversion = True,
             )
             for m in module:
                 if m.used_alt_key and not slicing:
@@ -666,6 +701,10 @@ def main(args, job_state):
             # Collect converted module tensors
             for m in module:
                 q_tensors.update(m.get_tensors())
+
+            escore_fixed = apply_minimax_m3_escore_export_fix(q_tensors, config)
+            if escore_fixed:
+                print(f" -- Applied MiniMax-M3 BF16-rounded e-score bias export fix to {escore_fixed} tensor(s)")
 
             # Unload module
             if not module.caps.get("retain_during_quant"):
@@ -789,6 +828,10 @@ def main(args, job_state):
             # Collect converted module tensors
             for m in module:
                 q_tensors.update(m.get_tensors())
+
+            escore_fixed = apply_minimax_m3_escore_export_fix(q_tensors, config)
+            if escore_fixed:
+                print(f" -- Applied MiniMax-M3 BF16-rounded e-score bias export fix to {escore_fixed} tensor(s)")
 
             # Unload module
             module.unload()

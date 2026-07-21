@@ -7,10 +7,11 @@ from ..util import parse_int_list
 from ..util.memory import free_mem
 from .model_tp import Model_TPMixin
 from .model_ls import Model_LSMixin
+from .model_segmented import Model_SegmentedMixin
 from ..util.tensor import g_tensor_cache
 from ..cache.recurrent_util import advance_recurrent_states
 
-class Model(Model_TPMixin, Model_LSMixin):
+class Model(Model_SegmentedMixin, Model_TPMixin, Model_LSMixin):
 
     def __init__(
         self,
@@ -28,6 +29,7 @@ class Model(Model_TPMixin, Model_LSMixin):
         self.active_devices = []
         self.output_device = None
         self.cache_weakrefs = {}
+        self._restored_cache_pages = {}
         self.recurrent_state_cls = None
         self.draft_verifier_params = {}
 
@@ -36,6 +38,13 @@ class Model(Model_TPMixin, Model_LSMixin):
         self.last_kv_module_idx_instance = None
         self.logit_layer_idx = None
         self.first_block_idx = None
+
+        # Hybrid PP+TP (TP2 fast pair embedded in a layer-split pipeline). Set during load_gen.
+        self.loaded_hybrid = False
+        self.hybrid_boundary = None        # module-list index where the TP region ends and overflow begins
+        self.tp_modules = None             # modules loaded tensor-parallel on the fast pair
+        self.fwd_modules_ls = None         # fwd_modules subset for the layer-split overflow region
+        self.hybrid_last_tp_kv_idx = None  # last KV module index within the TP region
 
         # Calibration options
         self.calibration_all_experts = False
@@ -182,6 +191,49 @@ class Model(Model_TPMixin, Model_LSMixin):
         pass
 
 
+    def on_cache_pages_restored(
+        self,
+        cache_id: int,
+        physical_pages: tuple[int, ...],
+        logical_positions: tuple[int, ...],
+    ):
+        """Publish a completed host restore and invalidate derived cache state."""
+        metadata = {
+            "cache_id": int(cache_id),
+            "physical_pages": tuple(int(page) for page in physical_pages),
+            "logical_positions": tuple(int(position) for position in logical_positions),
+        }
+        self._restored_cache_pages[int(cache_id)] = metadata
+        for module in self:
+            hook = getattr(module, "on_cache_pages_restored", None)
+            if hook is not None:
+                hook(**metadata)
+
+        # Outer graphs capture derived cache pointers and selected-key state.
+        # The first resumed forward is eager; subsequent forwards may recapture.
+        for name in tuple(vars(self)):
+            if name.startswith(("_ls_graph_", "_tv_graph_", "_prefill_graph_seg_")):
+                delattr(self, name)
+
+
+    def _begin_restored_cache_forward(self, params: dict):
+        cache = params.get("cache")
+        if cache is None:
+            return None
+        cache_id = int(getattr(cache, "cache_id", id(cache)))
+        metadata = self._restored_cache_pages.get(cache_id)
+        if metadata is None:
+            return None
+        params["_glm_host_pages_restored"] = metadata
+        params["disable_decode_segment_graph"] = True
+        return cache_id
+
+
+    def _finish_restored_cache_forward(self, cache_id: int | None):
+        if cache_id is not None:
+            self._restored_cache_pages.pop(cache_id, None)
+
+
     @torch.inference_mode
     def prefill(self, input_ids: torch.Tensor, params: dict | None = None):
         """
@@ -194,15 +246,66 @@ class Model(Model_TPMixin, Model_LSMixin):
         """
         if params is None:
             params = {}
+        restored_cache_id = self._begin_restored_cache_forward(params)
         x = self.prepare_inputs(input_ids, params)
-        if self.loaded_tp:
+        if self.loaded_segmented:
+            y = self.prefill_segmented(x, params)
+            advance_recurrent_states(input_ids, params, self)
+            self._finish_restored_cache_forward(restored_cache_id)
+            return y
+        elif self.loaded_hybrid:
+            y = self.prefill_hybrid(x, params)
+            advance_recurrent_states(input_ids, params, self)
+            self._finish_restored_cache_forward(restored_cache_id)
+            return y
+        elif self.loaded_tp:
             y = self.prefill_tp(x, params, self.last_kv_module_idx, self.modules)
             advance_recurrent_states(input_ids, params, self)
+            self._finish_restored_cache_forward(restored_cache_id)
             return y
         else:
             y = self.prefill_ls(x, params)
             advance_recurrent_states(input_ids, params, self)
+            self._finish_restored_cache_forward(restored_cache_id)
             return y
+
+
+    @torch.inference_mode
+    def prefill_pipeline(
+        self,
+        chunk_input_ids: list[torch.Tensor],
+        chunk_params: list[dict],
+        mtp_capture: bool = False,
+    ):
+        """
+        Pipelined prompt prefill across layer-split segments (F7).
+
+        Takes a list of per-chunk input_ids and matching per-chunk params
+        (each with its own cache_seqlens, dev_cache, etc.). Runs
+        prepare_inputs() per chunk to embed the tokens, then dispatches all
+        chunks to prefill_segmented_pipeline(), which schedules a wavefront
+        across segment streams so segment s can run chunk i+1 while segment
+        s+1 runs chunk i.
+
+        Only valid for segmented LS-only topology (the pipeline fast path
+        falls back to one-chunk-at-a-time prefill otherwise). Recurrent
+        state advancement runs once at the end for the final chunk's params.
+
+        When mtp_capture is set the final segment runs the full epilog so the
+        target's final RMSNorm captures the post-norm hidden in each chunk's
+        params["export_states"]; the caller (GLM MTP prefill) reads those out
+        to seed the draft head. The final segment runs eager in that case.
+        """
+        restored_cache_id = self._begin_restored_cache_forward(chunk_params[0])
+        try:
+            chunk_inputs = [self.prepare_inputs(ids, p) for ids, p in zip(chunk_input_ids, chunk_params)]
+            y = self.prefill_segmented_pipeline(chunk_inputs, chunk_params, mtp_capture=mtp_capture)
+            # advance_recurrent_states reads params that were mutated during the
+            # final segment's prefill; use the last chunk's params.
+            advance_recurrent_states(chunk_input_ids[-1], chunk_params[-1], self)
+            return y
+        finally:
+            self._finish_restored_cache_forward(restored_cache_id)
 
 
     @torch.inference_mode
@@ -217,23 +320,50 @@ class Model(Model_TPMixin, Model_LSMixin):
         """
         if params is None:
             params = {}
+        restored_cache_id = self._begin_restored_cache_forward(params)
         x = self.prepare_inputs(input_ids, params)
-        if self.loaded_tp:
+        if self.loaded_segmented:
+            y = self.forward_segmented(x, params)
+            advance_recurrent_states(input_ids, params, self)
+            self._finish_restored_cache_forward(restored_cache_id)
+            return y
+        elif self.loaded_hybrid:
+            y = self.forward_hybrid(x, params)
+            advance_recurrent_states(input_ids, params, self)
+            self._finish_restored_cache_forward(restored_cache_id)
+            return y
+        elif self.loaded_tp:
             y = self.forward_tp(x, params, self.last_kv_module_idx, self.modules)
             advance_recurrent_states(input_ids, params, self)
+            self._finish_restored_cache_forward(restored_cache_id)
             return y
         else:
             y = self.forward_ls(x, params)
             advance_recurrent_states(input_ids, params, self)
+            self._finish_restored_cache_forward(restored_cache_id)
             return y
 
 
     def unload(self):
+        # Cache modules free their tensors during unload. Drain/cancel host L2
+        # transfers first so no background worker retains a physical page read.
+        for cache_ref in list(self.cache_weakrefs.values()):
+            cache = cache_ref()
+            if cache is not None:
+                cache.close_host_page_stores()
         for module in self.modules:
             module.unload()
         self.active_devices = []
-        self.unload_tp()
+        if self.loaded_segmented:
+            self._unload_segmented()
+        else:
+            self.unload_tp()
         self.output_device = None
+        self.loaded_hybrid = False
+        self.hybrid_boundary = None
+        self.tp_modules = None
+        self.fwd_modules_ls = None
+        self.hybrid_last_tp_kv_idx = None
 
 
     def load_gen(
@@ -255,6 +385,10 @@ class Model(Model_TPMixin, Model_LSMixin):
         max_batch_size: int = 1,
         tp_options: dict | None = None,
         autosplit_no_forward: bool = False,
+        hybrid_pp_tp: bool = False,
+        hybrid_tp_pair: list[int] | None = None,
+        hybrid_tp_layers: int | None = None,
+        segment_topology_yaml: str | None = None,
     ):
         """
         Load model, generator function. For regular function, call load() with the same arguments
@@ -344,6 +478,25 @@ class Model(Model_TPMixin, Model_LSMixin):
 
         :param autosplit_no_forward:
             For debug purposes, skip reference forward pass during autosplit load.
+
+        :param hybrid_pp_tp:
+            Load in hybrid pipeline+tensor-parallel mode: a TP2 "fast pair" runs the first ``hybrid_tp_layers``
+            inner transformer layers (plus the embedding) tensor-parallel, and the remaining layers overflow onto
+            the other devices via the proven layer-split path. The full hidden state is handed off at the boundary.
+            Requires ``tensor_p``-style options (``tp_options``, ``tp_backend``, etc.) and ``hybrid_tp_pair`` /
+            ``hybrid_tp_layers``.
+
+        :param hybrid_tp_pair:
+            List of two CUDA device ordinals that form the TP2 fast pair, e.g. ``[0, 3]``.
+
+        :param hybrid_tp_layers:
+            Number of inner transformer layers to place in the TP2 region. The rest (plus final norm + lm_head)
+            overflow to the remaining active devices via layer-split.
+
+        :param segment_topology_yaml:
+            Path to a YAML file describing a segmented pipeline+tensor-parallel topology: an arbitrary interleaving
+            of whole-layer (``ls``) segments and tensor-parallel-layer (``tp``) segments, each a contiguous inner
+            layer range on a disjoint device set. See HANDOVER_SEGMENTED_PP_TP_TOPOLOGY.md. Overrides hybrid_pp_tp.
         """
 
         free_mem()
@@ -434,6 +587,51 @@ class Model(Model_TPMixin, Model_LSMixin):
                 if tp_options is None:
                     tp_options = {}
 
+                if hybrid_pp_tp:
+                    yield from self._load_hybrid(
+                        progressbar,
+                        reserve_per_device,
+                        use_per_device,
+                        active_devices,
+                        max_chunk_size,
+                        max_output_size,
+                        max_output_factor,
+                        callback,
+                        generator,
+                        tp_output_device,
+                        tp_dev_limits,
+                        tp_backend,
+                        verbose,
+                        tp_options,
+                        max_batch_size,
+                        autosplit_no_forward,
+                        hybrid_tp_pair,
+                        hybrid_tp_layers,
+                    )
+                    free_mem()
+                    g_tensor_cache.drop_all()
+                    return
+
+                if segment_topology_yaml:
+                    yield from self._load_segmented(
+                        segment_topology_yaml,
+                        progressbar,
+                        reserve_per_device,
+                        use_per_device,
+                        active_devices,
+                        max_chunk_size,
+                        max_output_size,
+                        max_output_factor,
+                        callback,
+                        generator,
+                        verbose,
+                        max_batch_size,
+                        autosplit_no_forward,
+                    )
+                    free_mem()
+                    g_tensor_cache.drop_all()
+                    return
+
                 yield from self._load_tp(
                     progressbar,
                     reserve_per_device,
@@ -469,6 +667,179 @@ class Model(Model_TPMixin, Model_LSMixin):
         kwargs["generator"] = False
         f = self.load_gen(*args, **kwargs)
         for _ in f: pass
+
+
+    def _load_hybrid(
+        self,
+        progressbar: bool,
+        reserve_per_device: list[int] | None,
+        use_per_device: list[int] | None,
+        active_devices: list[int],
+        max_chunk_size: int,
+        max_output_size: int,
+        max_output_factor: int,
+        callback: Callable[[int, int], None] | None,
+        generator: bool,
+        tp_output_device,
+        tp_dev_limits: dict | None,
+        tp_backend: str,
+        verbose: bool,
+        tp_options: dict,
+        max_batch_size: int,
+        autosplit_no_forward: bool,
+        hybrid_tp_pair: list[int],
+        hybrid_tp_layers: int,
+    ):
+        """
+        Hybrid pipeline + tensor-parallel load.
+
+        The first ``hybrid_tp_layers`` inner transformer layers (plus the embedding) are loaded tensor-parallel on
+        the two-device fast pair via the existing ``_load_tp`` path; the remaining layers (plus final norm and
+        lm_head) overflow onto the other active devices via the existing layer-split ``_load_autosplit`` path.
+
+        Correctness holds by construction: the TP2 pair jointly owns each complete layer in the TP region (2-way
+        reduce), while each overflow layer is a whole module on one device (no reduce). The boundary is a plain
+        full-hidden-state handoff (``prepare_for_device`` -> ``tensor.to(device)``), identical to what layer-split
+        already does between adjacent devices.
+        """
+        first_block = self.first_block_idx if self.first_block_idx is not None else 0
+        split_idx = first_block + hybrid_tp_layers
+        assert hybrid_tp_layers >= 1, "hybrid_tp_layers must be >= 1"
+        assert split_idx < len(self.modules), \
+            "hybrid_tp_layers leaves nothing in the overflow region; use plain tensor_p instead"
+        assert len(hybrid_tp_pair) == 2, "hybrid_tp_pair must specify exactly two devices"
+        for d in hybrid_tp_pair:
+            assert d in active_devices, f"hybrid_tp_pair device {d} is not an active device"
+
+        tp_modules = self.modules[:split_idx]
+        ls_modules = self.modules[split_idx:]
+        overflow_devices = [d for d in active_devices if d not in hybrid_tp_pair]
+        assert overflow_devices, \
+            "Hybrid PP+TP requires at least one overflow device outside the TP pair"
+
+        if tp_output_device is None:
+            tp_output_device = hybrid_tp_pair[0]
+        else:
+            tp_output_device = torch.device(tp_output_device).index
+        assert tp_output_device in hybrid_tp_pair, \
+            "tp_output_device must be one of the hybrid TP pair devices"
+
+        print(
+            f"[hybrid_pp_tp] TP region: {len(tp_modules)} modules on pair {hybrid_tp_pair} "
+            f"(first {hybrid_tp_layers} inner layers); overflow: {len(ls_modules)} modules on {overflow_devices}",
+            flush = True,
+        )
+
+        # --- TP region on the fast pair (do not close stc; overflow still needs it) ---
+        yield from self._load_tp(
+            progressbar,
+            reserve_per_device,
+            use_per_device,
+            list(hybrid_tp_pair),
+            max_chunk_size,
+            max_output_size,
+            max_output_factor,
+            callback,
+            generator,
+            tp_output_device,
+            self.config,
+            tp_modules,
+            tp_dev_limits,
+            tp_backend,
+            verbose,
+            tp_options,
+            close_stc = False,
+        )
+        # _load_tp sets self.loaded_tp = True and self.active_devices = (reordered) pair
+        tp_active_devices = list(self.active_devices)
+
+        # --- Overflow region (layer-split style) on the remaining devices ---
+        # The overflow starts at an inner transformer layer, whose input is the float residual stream, so feed the
+        # autosplit load a hidden-state-shaped dummy state instead of the default token-id state.
+        initial_dummy_shape = (1, max_chunk_size, self.config.hidden_size)
+        initial_dummy_dtype = torch.float
+        yield from self._load_autosplit(
+            progressbar,
+            reserve_per_device,
+            use_per_device,
+            overflow_devices,
+            max_chunk_size,
+            max_output_size,
+            max_output_factor,
+            callback,
+            generator,
+            self.config,
+            ls_modules,
+            verbose,
+            max_batch_size,
+            self.cache_weakrefs,
+            autosplit_no_forward,
+            initial_dummy_shape,
+            initial_dummy_dtype,
+        )
+        # _load_autosplit overwrote self.active_devices with the overflow devices; restore the pair for forward_tp.
+        self.active_devices = tp_active_devices
+
+        # --- boundary bookkeeping ---
+        self.hybrid_boundary = split_idx
+        self.tp_modules = tp_modules
+        self.fwd_modules_ls = [entry for entry in self.fwd_modules if entry[2] >= split_idx]
+        # Regional last KV module within the TP region. Informational: the TP region always runs as a full forward
+        # (see forward_hybrid/prefill_hybrid) so this index is not used to trigger an early return.
+        self.hybrid_last_tp_kv_idx = None
+        for i in range(len(tp_modules) - 1, -1, -1):
+            if tp_modules[i].all_cache_modules():
+                self.hybrid_last_tp_kv_idx = i
+                break
+        self.loaded_hybrid = True
+        self.output_device = self.modules[-1].device
+
+        print(
+            f"[hybrid_pp_tp] loaded. boundary={split_idx} tp_output_device={tp_output_device} "
+            f"output_device={self.output_device}",
+            flush = True,
+        )
+
+        if 'yield' in locals():
+            yield
+
+
+    # Params keys that the TP region (prepare_inputs_for_tp + the in-process output-device pseudo-worker) rewrites
+    # in place. The hybrid snapshots them around the TP forward so the layer-split overflow pass sees the originals.
+    _hybrid_ls_param_keys = (
+        "cache", "block_table", "cache_seqlens", "positions", "position_ids", "indexed_embeddings",
+    )
+
+    def _forward_tp_region(self, x: torch.Tensor, params: dict) -> torch.Tensor:
+        """
+        Run the TP region as a full forward and return the boundary hidden state on the TP output device.
+
+        Used for BOTH decode (forward) and prompt (prefill): attention writes K/V cache based on the sequence
+        length, not on the block-level prefill flag, so running every TP layer fully still populates the cache and
+        produces the correct full residual state at the boundary (including the last TP block's MLP).
+        """
+        saved = {k: params[k] for k in self._hybrid_ls_param_keys if k in params}
+        y = self.forward_tp(
+            x, params, self.hybrid_last_tp_kv_idx, self.tp_modules, return_hidden = True,
+        )
+        params.update(saved)
+        return y
+
+
+    def forward_hybrid(self, x: torch.Tensor, params: dict) -> torch.Tensor:
+        # --- TP region: layers [0, boundary) on the fast pair ---
+        y = self._forward_tp_region(x, params)
+        # --- overflow region: layers [boundary, N) layer-split style ---
+        y = self.forward_ls(y, params, fwd_modules = self.fwd_modules_ls)
+        return y
+
+
+    def prefill_hybrid(self, x: torch.Tensor, params: dict | None = None):
+        # --- TP region: run fully (writes its K/V caches) and return the boundary hidden state ---
+        y = self._forward_tp_region(x, params)
+        # --- overflow region: prefill, stopping at the global last KV module (which lives in the overflow region) ---
+        self.prefill_ls(y, params, fwd_modules = self.fwd_modules_ls)
+        return None
 
 
     def get_load_metrics(self):

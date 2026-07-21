@@ -1,0 +1,4 @@
+# Exact single-Pro reference placement for the production-MUL1 medium26 fixture.
+# Keep cuda:1 visible but idle so LS1 and TP2 see the same process environment.
+segments:
+  - {kind: ls, name: medium26_ls1, devices: [0], layers: [0, 26], include_epilog: true}

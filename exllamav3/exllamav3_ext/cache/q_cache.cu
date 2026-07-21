@@ -20,8 +20,7 @@ void quant_cache_cont
 (
     const at::Tensor& in,
     const at::Tensor& out,
-    const at::Tensor& out_scales,
-    float compand_a
+    const at::Tensor& out_scales
 )
 {
     const at::cuda::OptionalCUDAGuard device_guard(in.device());
@@ -40,14 +39,11 @@ void quant_cache_cont
 
     TORCH_CHECK(2 <= bits && bits <= 8, "no kernel for K/V bitrate");
 
-    int num_blocks = CEIL_DIVIDE(bsz, MAX_WARPS * 4);
-    quant_cache_cont_kernel_instances[bits - 2]<<<num_blocks, MAX_WARPS * 32, 0, stream>>>
+    quant_cache_cont_kernel_instances[bits - 2]<<<bsz, 32, 0, stream>>>
     (
         (const half*) in.data_ptr(),
         (uint32_t*) out.data_ptr(),
-        (half*) out_scales.data_ptr(),
-        bsz,
-        compand_a
+        (half*) out_scales.data_ptr()
     );
     cuda_check(cudaPeekAtLastError());
 }
@@ -64,8 +60,7 @@ void dequant_cache_cont
 (
     const at::Tensor& in,
     const at::Tensor& in_scales,
-    const at::Tensor& out,
-    float compand_a
+    const at::Tensor& out
 )
 {
     const at::cuda::OptionalCUDAGuard device_guard(in.device());
@@ -84,14 +79,11 @@ void dequant_cache_cont
 
     TORCH_CHECK(2 <= bits && bits <= 8, "no kernel for K/V bitrate");
 
-    int num_blocks = CEIL_DIVIDE(bsz, MAX_WARPS * 4);
-    dequant_cache_cont_kernel_instances[bits - 2]<<<num_blocks, MAX_WARPS * 32, 0, stream>>>
+    dequant_cache_cont_kernel_instances[bits - 2]<<<bsz, 32, 0, stream>>>
     (
         (const uint32_t*) in.data_ptr(),
         (const half*) in_scales.data_ptr(),
-        (half*) out.data_ptr(),
-        bsz,
-        compand_a
+        (half*) out.data_ptr()
     );
     cuda_check(cudaPeekAtLastError());
 }
@@ -108,7 +100,7 @@ page_size: 256
 seq_len: number of positions (size: dim) to update from end of each sequence
 */
 
-void quant_cache_paged_gr
+void quant_cache_paged
 (
     const at::Tensor& k_in,
     const at::Tensor& k_out,
@@ -119,14 +111,11 @@ void quant_cache_paged_gr
     const at::Tensor& cache_seqlens,
     const at::Tensor& block_table,
     int page_size,
-    int seq_len,
-    float compand_a,
-    bool in_contiguous,
-    Graph* graph
+    int seq_len
 )
 {
     const at::cuda::OptionalCUDAGuard device_guard(k_in.device());
-    cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(k_in, kHalf);
     TORCH_CHECK_DTYPE(k_out, kInt);
@@ -146,15 +135,14 @@ void quant_cache_paged_gr
     else
         TORCH_CHECK(false, "paged cache must be 3D or 4D")
 
-    int groups_per_token = dim / 32;
-    TORCH_CHECK(dim == 32 * groups_per_token, "dim must be a multiple of 32");
-    int chunks_per_token = CEIL_DIVIDE(groups_per_token, 4);     // 4-group warp chunks per token
-    int tb_per_token = CEIL_DIVIDE(chunks_per_token, MAX_WARPS); // Threadblocks per token position
-    int tb_usage = CEIL_DIVIDE(chunks_per_token, tb_per_token);  // Number of warps to use per threadblock
+    int warps_per_token = dim / 32;
+    TORCH_CHECK(dim == 32 * warps_per_token, "dim must be a multiple of 32");
+    int tb_per_token = CEIL_DIVIDE(warps_per_token, MAX_WARPS);  // Threadblocks per token position
+    int tb_usage = CEIL_DIVIDE(warps_per_token, tb_per_token);   // Number of warps to use per threadblock
 
     TORCH_CHECK(k_out.dim() == 3 && v_out.dim() == 3, "paged q.cache must have shape (num_pages, page_size, dim // 32 * bitrate)")
-    int k_bits = k_out.size(2) / groups_per_token;
-    int v_bits = v_out.size(2) / groups_per_token;
+    int k_bits = k_out.size(2) / warps_per_token;
+    int v_bits = v_out.size(2) / warps_per_token;
 
     int bsz = block_table.size(0);
     int blocks_per_seq = block_table.size(1);
@@ -164,62 +152,21 @@ void quant_cache_paged_gr
 
     TORCH_CHECK(2 <= k_bits && k_bits <= 8 && 2 <= v_bits && v_bits <= 8, "no kernel for K/V bitrate");
 
-    void* kernel_ptr = (void*) quant_cache_paged_kernel_instances[k_bits - 2][v_bits - 2];
-    const half* k_in_ptr = (const half*) k_in.data_ptr();
-    uint32_t* k_out_ptr = (uint32_t*) k_out.data_ptr();
-    half* k_out_scales_ptr = (half*) k_out_scales.data_ptr();
-    const half* v_in_ptr = (const half*) v_in.data_ptr();
-    uint32_t* v_out_ptr = (uint32_t*) v_out.data_ptr();
-    half* v_out_scales_ptr = (half*) v_out_scales.data_ptr();
-    const uint32_t* cache_seqlens_ptr = (const uint32_t*) cache_seqlens.data_ptr();
-    const uint32_t* block_table_ptr = (const uint32_t*) block_table.data_ptr();
-    int in_cont = in_contiguous ? 1 : 0;
-
-    void* kernel_args[] =
-    {
-        &k_in_ptr,
-        &k_out_ptr,
-        &k_out_scales_ptr,
-        &v_in_ptr,
-        &v_out_ptr,
-        &v_out_scales_ptr,
-        &cache_seqlens_ptr,
-        &block_table_ptr,
-        &blocks_per_seq,
-        &groups_per_token,
-        &compand_a,
-        &in_cont
-    };
-    cuda_check(cudaLaunchKernel(kernel_ptr, blocks, threads, kernel_args, 0, stream));
-
-    if (graph)
-    {
-        graph->record_param(kernel_ptr, GP_qcache_seqlens, 6);
-        graph->record_param(kernel_ptr, GP_qcache_block_table, 7);
-        graph->record_param(kernel_ptr, GP_qcache_blocks_per_seq, 8, 4);
-        graph->record_param(kernel_ptr, GP_end, 0);
-    }
+    quant_cache_paged_kernel_instances[k_bits - 2][v_bits - 2]<<<blocks, threads, 0, stream>>>
+    (
+        (const half*) k_in.data_ptr(),
+        (uint32_t*) k_out.data_ptr(),
+        (half*) k_out_scales.data_ptr(),
+        (const half*) v_in.data_ptr(),
+        (uint32_t*) v_out.data_ptr(),
+        (half*) v_out_scales.data_ptr(),
+        (const uint32_t*) cache_seqlens.data_ptr(),
+        (const uint32_t*) block_table.data_ptr(),
+        // page_size,
+        blocks_per_seq,
+        dim
+    );
     cuda_check(cudaPeekAtLastError());
-}
-
-void quant_cache_paged
-(
-    const at::Tensor& k_in,
-    const at::Tensor& k_out,
-    const at::Tensor& k_out_scales,
-    const at::Tensor& v_in,
-    const at::Tensor& v_out,
-    const at::Tensor& v_out_scales,
-    const at::Tensor& cache_seqlens,
-    const at::Tensor& block_table,
-    int page_size,
-    int seq_len,
-    float compand_a,
-    bool in_contiguous
-)
-{
-    quant_cache_paged_gr(k_in, k_out, k_out_scales, v_in, v_out, v_out_scales, cache_seqlens,
-                         block_table, page_size, seq_len, compand_a, in_contiguous, nullptr);
 }
 
 /*
@@ -244,8 +191,7 @@ void dequant_cache_paged
     const at::Tensor& cache_seqlens,
     const at::Tensor& block_table,
     int page_size,
-    int sliding_window,
-    float compand_a
+    int sliding_window
 )
 {
     const at::cuda::OptionalCUDAGuard device_guard(k_in.device());
@@ -269,24 +215,23 @@ void dequant_cache_paged
     else
         TORCH_CHECK(false, "paged cache must be 3D or 4D")
 
-    int groups_per_token = dim / 32;
-    TORCH_CHECK(dim == 32 * groups_per_token, "dim must be a multiple of 32");
-    int chunks_per_token = CEIL_DIVIDE(groups_per_token, 4);
+    int warps_per_token = dim / 32;
+    TORCH_CHECK(dim == 32 * warps_per_token, "dim must be a multiple of 32");
 
     int bsz = block_table.size(0);
     int pages_per_seq = block_table.size(1);
-    int chunks_per_seq = pages_per_seq * page_size * chunks_per_token;
+    int warps_per_seq = pages_per_seq * page_size * warps_per_token;
 
-    int num_blocks = CEIL_DIVIDE(chunks_per_seq, MAX_WARPS);
+    int num_blocks = CEIL_DIVIDE(32 * warps_per_seq, 32 * MAX_WARPS);
     int num_tb = CEIL_DIVIDE(num_blocks, ITER_PER_TB);
 
-    int num_threads = MIN(32 * chunks_per_seq, 32 * MAX_WARPS);
+    int num_threads = MIN(32 * warps_per_seq, 32 * MAX_WARPS);
     dim3 blocks(num_tb, bsz);
     dim3 threads(num_threads);
 
     TORCH_CHECK(k_in.dim() == 3 && v_in.dim() == 3, "paged q.cache must have shape (num_pages, page_size, dim // 32 * bitrate)")
-    int k_bits = k_in.size(2) / groups_per_token;
-    int v_bits = v_in.size(2) / groups_per_token;
+    int k_bits = k_in.size(2) / warps_per_token;
+    int v_bits = v_in.size(2) / warps_per_token;
 
     TORCH_CHECK(2 <= k_bits && k_bits <= 8 && 2 <= v_bits && v_bits <= 8, "no kernel for K/V bitrate");
 
@@ -300,11 +245,72 @@ void dequant_cache_paged
         (half*) v_out.data_ptr(),
         (const uint32_t*) cache_seqlens.data_ptr(),
         (const uint32_t*) block_table.data_ptr(),
+        // page_size,
         pages_per_seq,
-        groups_per_token,
-        chunks_per_token,
-        sliding_window,
-        compand_a
+        warps_per_token,
+        num_blocks,
+        sliding_window
+    );
+    cuda_check(cudaPeekAtLastError());
+}
+
+
+void dequant_cache_mla_q8_rows
+(
+    const at::Tensor& q,
+    const at::Tensor& scales,
+    const at::Tensor& raw,
+    const at::Tensor& out,
+    const at::Tensor& logical_positions,
+    const at::Tensor& block_table
+)
+{
+    const at::cuda::OptionalCUDAGuard device_guard(q.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    TORCH_CHECK_DTYPE(q, kInt);
+    TORCH_CHECK_DTYPE(scales, kHalf);
+    TORCH_CHECK_DTYPE(raw, kHalf);
+    TORCH_CHECK_DTYPE(out, kHalf);
+    TORCH_CHECK_DTYPE(logical_positions, kLong);
+    TORCH_CHECK_DTYPE(block_table, kInt);
+    TORCH_CHECK(q.is_cuda() && scales.is_cuda() && raw.is_cuda() && out.is_cuda(),
+                "MLA Q8 cache tensors must be CUDA");
+    TORCH_CHECK(logical_positions.is_cuda() && block_table.is_cuda(),
+                "MLA Q8 indices must be CUDA");
+    TORCH_CHECK(q.is_contiguous() && scales.is_contiguous() && raw.is_contiguous() &&
+                out.is_contiguous() && logical_positions.is_contiguous() &&
+                block_table.is_contiguous(), "MLA Q8 tensors must be contiguous");
+    TORCH_CHECK(q.dim() == 3 && q.size(1) == CQ_PAGE_SIZE && q.size(2) == 128,
+                "MLA Q8 data must be [pages, 256, 128]");
+    TORCH_CHECK(scales.dim() == 3 && scales.size(0) == q.size(0) &&
+                scales.size(1) == CQ_PAGE_SIZE && scales.size(2) == 16,
+                "MLA Q8 scales must be [pages, 256, 16]");
+    TORCH_CHECK(raw.dim() == 3 && raw.size(0) == q.size(0) &&
+                raw.size(1) == CQ_PAGE_SIZE && raw.size(2) == 64,
+                "MLA Q8 raw cache must be [pages, 256, 64]");
+    TORCH_CHECK(logical_positions.dim() == 1, "logical_positions must be rank 1");
+    TORCH_CHECK(out.dim() == 2 && out.size(0) == logical_positions.size(0) &&
+                out.size(1) == 576, "MLA Q8 output must be [rows, 576]");
+    TORCH_CHECK(block_table.dim() == 2 && block_table.size(0) == 1,
+                "MLA Q8 block_table must be [1, pages]");
+    TORCH_CHECK(q.get_device() == scales.get_device() && q.get_device() == raw.get_device() &&
+                q.get_device() == out.get_device() &&
+                q.get_device() == logical_positions.get_device() &&
+                q.get_device() == block_table.get_device(),
+                "MLA Q8 tensors must be on the same device");
+
+    const int rows = logical_positions.size(0);
+    if (!rows) return;
+    dim3 blocks(rows);
+    dim3 threads(18 * 32);
+    dequant_cache_mla_q8_rows_kernel<<<blocks, threads, 0, stream>>>(
+        (const uint32_t*) q.data_ptr(),
+        (const half*) scales.data_ptr(),
+        (const half*) raw.data_ptr(),
+        (half*) out.data_ptr(),
+        (const int64_t*) logical_positions.data_ptr(),
+        (const uint32_t*) block_table.data_ptr()
     );
     cuda_check(cudaPeekAtLastError());
 }

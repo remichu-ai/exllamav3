@@ -591,6 +591,18 @@ class VariantSafetensorsCollection(SafetensorsCollection):
         return self.main
 
 
+    def _get_tensor_keys(self, prefix: str):
+        keys = set()
+        for stc in [self.main] + [s for _, _, s in self.stcs]:
+            if prefix in stc.tensor_file_map:
+                keys.add(prefix)
+            keys.update(stc.get_tensor_file_map_trie().keys(prefix + "."))
+        return sorted(
+            key for key in keys
+            if self.find_stc(key).has_tensor(key)
+        )
+
+
     def has_tensor(
         self,
         key: str,
@@ -622,10 +634,7 @@ class VariantSafetensorsCollection(SafetensorsCollection):
         prefix: str,
     ):
         if prefix not in self._get_tensor_sizes_cache:
-            keys = [self.main.tensor_file_map.get(prefix)]
-            if keys[0] is None:
-                keys = []
-            keys += self.main.get_tensor_file_map_trie().keys(prefix + ".")
+            keys = self._get_tensor_keys(prefix)
             sizes = [self.get_tensor_size(key) for key in keys]
             self._get_tensor_sizes_cache[prefix] = sizes
         return self._get_tensor_sizes_cache[prefix]
@@ -660,7 +669,7 @@ class VariantSafetensorsCollection(SafetensorsCollection):
                     keys_ = []
                 keys_ += s.get_tensor_file_map_trie().keys(prefix + ".")
                 keys |= set(keys_)
-            keys = list(keys)
+            keys = [key for key in keys if self.find_stc(key).has_tensor(key)]
 
         results = {}
         for key in keys:
@@ -686,10 +695,7 @@ class VariantSafetensorsCollection(SafetensorsCollection):
         device: torch.device | None = None,
         allow_bf16: bool = False,
     ) -> dict:
-        keys = [
-            key for key in self.main.tensor_file_map.keys()
-            if key == prefix or key.startswith(prefix + ".")
-        ]
+        keys = self._get_tensor_keys(prefix)
         result = {key: self.find_stc(key).get_tensor(key, device, allow_bf16 = allow_bf16) for key in keys}
         return result
 

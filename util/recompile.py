@@ -22,6 +22,8 @@ def main(args):
     # Config/model
     config = Config.from_directory(args.in_dir)
     model = Model.from_config(config)
+    mtp_model = Model.from_config(config, component = "mtp") \
+        if "mtp" in config.model_classes else None
 
     # Tensor collection
     stc = SafetensorsCollection(args.in_dir, tensor_name_fixes = config.get_tensor_name_fixes())
@@ -63,7 +65,7 @@ def main(args):
         "model_stc": True
     }
 
-    compile_model(compile_args, model, config, None)
+    compile_model(compile_args, model, config, None, mtp_model)
 
 
 if __name__ == "__main__":

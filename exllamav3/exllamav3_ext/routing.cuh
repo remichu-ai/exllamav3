@@ -10,8 +10,7 @@ void routing_ds3_nogroup
     const c10::optional<at::Tensor>& bias,
     at::Tensor topk_indices,
     at::Tensor topk_weights,
-    const float scaling_factor,
-    const c10::optional<at::Tensor>& gate_t
+    const float scaling_factor
 );
 
 void routing_ds3_nogroup_logits
@@ -32,7 +31,6 @@ void routing_std
     at::Tensor topk_indices,
     at::Tensor topk_weights,
     const c10::optional<at::Tensor>& per_expert_scale,
-    const c10::optional<at::Tensor>& gate_t,
     const c10::optional<at::Tensor>& bias
 );
 

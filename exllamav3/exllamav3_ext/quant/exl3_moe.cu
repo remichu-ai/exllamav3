@@ -33,6 +33,108 @@ fp_exl3_moe_kernel exl3_moe_kernel_instances[] =
     exl3_moe_kernel_k8_n128_cb1(), exl3_moe_kernel_k8_n256_cb1(), exl3_moe_kernel_k8_n128_cb2(), exl3_moe_kernel_k8_n256_cb2()
 };
 
+template <typename index_t>
+__global__ void exl3_moe_combine_kernel
+(
+    const float* __restrict__ route_partials,
+    const index_t* __restrict__ topk_ids,
+    const int64_t* __restrict__ expert_count,
+    float* __restrict__ output_state,
+    const int hidden_dim,
+    const int num_experts_per_tok,
+    const int num_experts,
+    const int max_tokens_per_expert,
+    const int skip_overflow
+)
+{
+    int token_idx = blockIdx.y;
+    int column_idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (column_idx >= hidden_dim) return;
+
+    float accumulator = 0.0f;
+    int route_start = token_idx * num_experts_per_tok;
+    for (int slot = 0; slot < num_experts_per_tok; ++slot)
+    {
+        int route_idx = route_start + slot;
+        int expert_idx = (int) topk_ids[route_idx];
+        bool valid = expert_idx >= 0 && expert_idx < num_experts;
+        if (valid && skip_overflow)
+            valid = expert_count[expert_idx] <= max_tokens_per_expert;
+        if (valid)
+            accumulator += route_partials[route_idx * hidden_dim + column_idx];
+    }
+    output_state[token_idx * hidden_dim + column_idx] = accumulator;
+}
+
+void exl3_moe_combine
+(
+    const at::Tensor& route_partials,
+    const at::Tensor& topk_ids,
+    const at::Tensor& expert_count,
+    const at::Tensor& output_state,
+    const int max_tokens_per_expert,
+    const bool skip_overflow
+)
+{
+    const at::cuda::OptionalCUDAGuard device_guard(route_partials.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    TORCH_CHECK_DTYPE(route_partials, kFloat);
+    TORCH_CHECK_DIM(route_partials, 2);
+    TORCH_CHECK(topk_ids.scalar_type() == at::kInt ||
+                topk_ids.scalar_type() == at::kLong,
+                "topk_ids must be int32 or int64");
+    TORCH_CHECK_DIM(topk_ids, 2);
+    TORCH_CHECK_DTYPE(expert_count, kLong);
+    TORCH_CHECK_DIM(expert_count, 1);
+    TORCH_CHECK_DTYPE(output_state, kFloat);
+    TORCH_CHECK_DIM(output_state, 2);
+    TORCH_CHECK(route_partials.is_contiguous() && topk_ids.is_contiguous() &&
+                expert_count.is_contiguous() && output_state.is_contiguous(),
+                "MoE combine tensors must be contiguous");
+
+    int bsz = topk_ids.size(0);
+    int num_experts_per_tok = topk_ids.size(1);
+    int hidden_dim = output_state.size(1);
+    int num_experts = expert_count.size(0) - 1;
+    TORCH_CHECK(route_partials.size(0) == bsz * num_experts_per_tok &&
+                route_partials.size(1) == hidden_dim,
+                "Route partials have incorrect shape");
+    TORCH_CHECK(output_state.size(0) == bsz,
+                "MoE combine output has incorrect batch size");
+
+    dim3 block_dim(256);
+    dim3 grid_dim((hidden_dim + block_dim.x - 1) / block_dim.x, bsz);
+    if (topk_ids.scalar_type() == at::kInt)
+        exl3_moe_combine_kernel<int32_t><<<grid_dim, block_dim, 0, stream>>>
+        (
+            (const float*) route_partials.data_ptr(),
+            (const int32_t*) topk_ids.data_ptr(),
+            (const int64_t*) expert_count.data_ptr(),
+            (float*) output_state.data_ptr(),
+            hidden_dim,
+            num_experts_per_tok,
+            num_experts,
+            max_tokens_per_expert,
+            skip_overflow ? 1 : 0
+        );
+    else
+        exl3_moe_combine_kernel<int64_t><<<grid_dim, block_dim, 0, stream>>>
+        (
+            (const float*) route_partials.data_ptr(),
+            (const int64_t*) topk_ids.data_ptr(),
+            (const int64_t*) expert_count.data_ptr(),
+            (float*) output_state.data_ptr(),
+            hidden_dim,
+            num_experts_per_tok,
+            num_experts,
+            max_tokens_per_expert,
+            skip_overflow ? 1 : 0
+        );
+
+    cuda_check(cudaPeekAtLastError());
+}
+
 /*
 Fused mixture-of-experts MLP operation for EXL3 weights
 
@@ -89,14 +191,9 @@ inputs:
     down_mcg
     down_mul1:
         bool, codebook flags
-
-    num_active:
-        number of experts with 0 < token count <= max_tokens_per_expert, i.e. the number of experts this kernel
-        will process. Used to size the launch: fewer, wider expert groups when few experts are active. Pass -1 if
-        unknown (defaults to MOE_SMS_PER_EXPERT-wide groups at max concurrency)
 */
 
-void exl3_moe
+static void exl3_moe_
 (
     const at::Tensor& hidden_state,
     const at::Tensor& output_state,
@@ -133,23 +230,19 @@ void exl3_moe
     const bool down_mul1,
 
     const float act_limit,
-    const int num_active
+
+    const int tile_overflow,
+    const bool output_per_route
 )
 {
     const at::cuda::OptionalCUDAGuard device_guard(hidden_state.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
-
-    // Nothing for the fused kernel to do
-    if (num_active == 0) return;
 
     // Validate args
     TORCH_CHECK_DTYPE(hidden_state, kHalf);
     TORCH_CHECK_DIM(hidden_state, 2);
     size_t bsz = hidden_state.size(0);
     size_t hidden_dim = hidden_state.size(1);
-
-    TORCH_CHECK_DTYPE(output_state, kFloat);
-    TORCH_CHECK_SHAPES_FULL(output_state, hidden_state);
 
     TORCH_CHECK_DTYPE(expert_count, kLong);
     TORCH_CHECK_DIM(expert_count, 1);
@@ -158,7 +251,21 @@ void exl3_moe
     TORCH_CHECK_DTYPE(token_sorted, kLong);
     TORCH_CHECK_DIM(token_sorted, 1);
     TORCH_CHECK_SHAPES_FULL(token_sorted, weight_sorted);
+    TORCH_CHECK(bsz && token_sorted.size(0) % bsz == 0,
+                "Number of routes must be divisible by batch size");
     size_t num_experts_per_tok = token_sorted.size(0) / bsz;
+
+    TORCH_CHECK_DTYPE(output_state, kFloat);
+    TORCH_CHECK_DIM(output_state, 2);
+    if (output_per_route)
+    {
+        TORCH_CHECK(output_state.size(0) == token_sorted.size(0),
+                    "Route partial output has incorrect number of rows");
+        TORCH_CHECK(output_state.size(1) == hidden_dim,
+                    "Route partial output has incorrect hidden dimension");
+    }
+    else
+        TORCH_CHECK_SHAPES_FULL(output_state, hidden_state);
 
     TORCH_CHECK_DTYPE(temp_state_g, kHalf);
     TORCH_CHECK_DTYPE(temp_state_u, kHalf);
@@ -207,19 +314,10 @@ void exl3_moe
     int cc = DevCtx::instance().get_cc(device);
     int* locks = DevCtx::instance().get_locks(device);
 
-    // Launch. All blocks of the grid must be co-resident for the group barriers, so groups * width <= num_sms.
-    // With a known number of active experts, launch only as many groups as there are experts and widen them to
-    // use the freed SMs, up to MOE_MAX_SMS_PER_EXPERT
+    // Launch
     int block_dim = EXL3_GEMM_BASE_THREADS * MOE_TILESIZE_K / 16;
     TORCH_CHECK(concurrency * MOE_SMS_PER_EXPERT <= num_sms, "Concurrency too high for device num_sms");
-    int num_groups = MIN((int) concurrency, MOE_MAX_GROUPS);
-    int group_size = MOE_SMS_PER_EXPERT;
-    if (num_active > 0)
-    {
-        num_groups = MIN(num_groups, num_active);
-        group_size = MIN(num_sms / num_groups, MOE_MAX_SMS_PER_EXPERT);
-    }
-    dim3 grid_dim(group_size, 1, num_groups);
+    dim3 grid_dim(MOE_SMS_PER_EXPERT, 1, concurrency);
 
     int N_off = 0;
     if (hidden_dim % 256 == 0 && intermediate_dim % 256 == 0) N_off = 1;
@@ -252,6 +350,7 @@ void exl3_moe
     void* _expert_count = expert_count.data_ptr();
     void* _token_sorted = token_sorted.data_ptr();
     void* _weight_sorted = weight_sorted.data_ptr();
+    int _output_per_route = output_per_route ? 1 : 0;
 
     void* kernelArgs[] =
     {
@@ -278,12 +377,14 @@ void exl3_moe
         (void*) &num_experts,
         (void*) &num_experts_per_tok,
         (void*) &max_tokens_per_expert,
-        (void*) &num_groups,
+        (void*) &concurrency,
         (void*) &act_limit,
         (void*) &act_function,
         (void*) &K_gate,
         (void*) &K_up,
         (void*) &K_down,
+        (void*) &tile_overflow,
+        (void*) &_output_per_route,
         (void*) &locks
     };
 
@@ -298,4 +399,96 @@ void exl3_moe
     );
 
     cuda_check(cudaPeekAtLastError());
+}
+
+void exl3_moe
+(
+    const at::Tensor& hidden_state,
+    const at::Tensor& output_state,
+    const at::Tensor& expert_count,
+    const at::Tensor& token_sorted,
+    const at::Tensor& weight_sorted,
+    const at::Tensor& temp_state_g,
+    const at::Tensor& temp_state_u,
+    const at::Tensor& temp_intermediate_g,
+    const at::Tensor& temp_intermediate_u,
+    const int act_function,
+    const int K_gate,
+    const int K_up,
+    const int K_down,
+    const at::Tensor& gate_ptrs_trellis,
+    const at::Tensor& gate_ptrs_suh,
+    const at::Tensor& gate_ptrs_svh,
+    const at::Tensor& up_ptrs_trellis,
+    const at::Tensor& up_ptrs_suh,
+    const at::Tensor& up_ptrs_svh,
+    const at::Tensor& down_ptrs_trellis,
+    const at::Tensor& down_ptrs_suh,
+    const at::Tensor& down_ptrs_svh,
+    const bool gate_mcg,
+    const bool gate_mul1,
+    const bool up_mcg,
+    const bool up_mul1,
+    const bool down_mcg,
+    const bool down_mul1,
+    const float act_limit,
+    const int tile_overflow
+)
+{
+    exl3_moe_(
+        hidden_state, output_state, expert_count, token_sorted, weight_sorted,
+        temp_state_g, temp_state_u, temp_intermediate_g, temp_intermediate_u,
+        act_function, K_gate, K_up, K_down,
+        gate_ptrs_trellis, gate_ptrs_suh, gate_ptrs_svh,
+        up_ptrs_trellis, up_ptrs_suh, up_ptrs_svh,
+        down_ptrs_trellis, down_ptrs_suh, down_ptrs_svh,
+        gate_mcg, gate_mul1, up_mcg, up_mul1, down_mcg, down_mul1,
+        act_limit, tile_overflow, false
+    );
+}
+
+void exl3_moe_partial
+(
+    const at::Tensor& hidden_state,
+    const at::Tensor& route_partials,
+    const at::Tensor& expert_count,
+    const at::Tensor& token_sorted,
+    const at::Tensor& weight_sorted,
+    const at::Tensor& temp_state_g,
+    const at::Tensor& temp_state_u,
+    const at::Tensor& temp_intermediate_g,
+    const at::Tensor& temp_intermediate_u,
+    const int act_function,
+    const int K_gate,
+    const int K_up,
+    const int K_down,
+    const at::Tensor& gate_ptrs_trellis,
+    const at::Tensor& gate_ptrs_suh,
+    const at::Tensor& gate_ptrs_svh,
+    const at::Tensor& up_ptrs_trellis,
+    const at::Tensor& up_ptrs_suh,
+    const at::Tensor& up_ptrs_svh,
+    const at::Tensor& down_ptrs_trellis,
+    const at::Tensor& down_ptrs_suh,
+    const at::Tensor& down_ptrs_svh,
+    const bool gate_mcg,
+    const bool gate_mul1,
+    const bool up_mcg,
+    const bool up_mul1,
+    const bool down_mcg,
+    const bool down_mul1,
+    const float act_limit,
+    const int tile_overflow
+)
+{
+    exl3_moe_(
+        hidden_state, route_partials, expert_count, token_sorted, weight_sorted,
+        temp_state_g, temp_state_u, temp_intermediate_g, temp_intermediate_u,
+        act_function, K_gate, K_up, K_down,
+        gate_ptrs_trellis, gate_ptrs_suh, gate_ptrs_svh,
+        up_ptrs_trellis, up_ptrs_suh, up_ptrs_svh,
+        down_ptrs_trellis, down_ptrs_suh, down_ptrs_svh,
+        gate_mcg, gate_mul1, up_mcg, up_mul1, down_mcg, down_mul1,
+        act_limit, tile_overflow, true
+    );
 }

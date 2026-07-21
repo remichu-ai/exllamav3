@@ -1,0 +1,33 @@
+# Capacity-focused 768k Q8 selective EP candidate.
+#
+# Retains the 24/22/7/5/5/5/5/5 LS attention/cache placement that reaches the
+# 768k warmup boundary on cuda:2. Only layer 52's final 64 routed experts move
+# from cuda:2 to cuda:5 (owner [0,192), peer [192,256)), leaving attention and
+# cache on cuda:2. cuda:5 later owns its normal five-layer LS stage. The pair
+# lacks direct P2P, so this capacity mode requires GLM_MOE_EP_CPU_BOUNCE=1.
+# Maximum-capacity validation used Q8 cache, reserve 0.25 GiB/device, b12x
+# latent/extend disabled, and sparse gather forced from token zero. The faster
+# validated 16k profile keeps the 768k Q8 cache but restores the F7 pipeline,
+# dense decode below 32k, and decode segment graphs; set
+# GLM_DECODE_SEGMENT_GRAPH_EAGER_DEVS=2 because cuda:2 owns the CPU-bounced EP
+# segment, and keep max_chunk=1024. The pipeline automatically serializes the
+# reused cuda:5 peer against its later LS stage.
+segments:
+  - {kind: ls, name: rtx6000_a, devices: [0], layers: [0, 24]}
+  - {kind: ls, name: rtx6000_b, devices: [1], layers: [24, 46]}
+  - kind: ep
+    name: rtx5090_ep64
+    devices: [2, 5]
+    layers: [46, 53]
+    output_device: 2
+    options:
+      owner_device: 2
+      peer_device: 5
+      split_expert: 192
+      selected_layer_range: [52, 53]
+      reuse_peer_in_later_ls: true
+  - {kind: ls, name: rtx4090,   devices: [3], layers: [53, 58]}
+  - {kind: ls, name: rtx3090_a, devices: [4], layers: [58, 63]}
+  - {kind: ls, name: rtx3090_b, devices: [5], layers: [63, 68]}
+  - {kind: ls, name: rtx3090_c, devices: [6], layers: [68, 73]}
+  - {kind: ls, name: rtx3090_d, devices: [7], layers: [73, 78], include_epilog: true}

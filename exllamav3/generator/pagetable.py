@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 from ..cache.cache import Cache
 if TYPE_CHECKING:
+    from ..cache.host_page_store import HostPageStore
     from .generator import Generator
 from ..constants import PAGE_SIZE
 from collections import deque, defaultdict
@@ -16,6 +17,7 @@ import time
 from ..cache import RecurrentCache
 from ..tokenizer.mm_embedding import FIRST_MM_EMBEDDING_INDEX
 from ..util import profile_opt
+from .paged_cache_trace import PageTableTrace
 
 
 def _tensor_blake2b_checksum(tensor: torch.Tensor, prev_hash: bytes | None) -> bytes:
@@ -33,6 +35,10 @@ def _randomhash():
 
 tensor_hash_checksum = _tensor_blake2b_checksum
 random_hash = _randomhash
+
+
+class PageReservationError(RuntimeError):
+    """The complete request cannot reserve GPU cache pages without waiting."""
 
 
 @dataclass
@@ -87,6 +93,8 @@ class CachePage:
     # Reuse unreferenced page
     def revert(self):
         assert self.can_revert
+        if self.pagetable.trace is not None:
+            self.pagetable.trace.cancel_provisional_eviction(self)
         self.phash = self.phash_revert
         self.prev_hash = self.prev_hash_revert
         self.access_serial = self.access_serial_revert
@@ -96,6 +104,9 @@ class CachePage:
     # Increase reference count
     def add_ref(self, serial):
         if self.ref_count == 0:
+            store = self.pagetable.host_page_store
+            if store is not None:
+                store.page_referenced(self)
             del self.pagetable.unreferenced_pages[self.phash]
             assert self.phash not in self.pagetable.referenced_pages
             self.pagetable.referenced_pages[self.phash] = self
@@ -106,6 +117,8 @@ class CachePage:
     # Increase reference count and clear page
     def add_ref_clear(self, serial, newhash):
         assert self.ref_count == 0
+        if self.pagetable.trace is not None:
+            self.pagetable.trace.record_eviction(self)
         del self.pagetable.unreferenced_pages[self.phash]
         self.phash = newhash
         assert self.phash not in self.pagetable.referenced_pages
@@ -120,6 +133,8 @@ class CachePage:
     def add_ref_unique(self, serial):
         self.backup()
         assert self.ref_count == 0
+        if self.pagetable.trace is not None:
+            self.pagetable.trace.record_eviction(self, provisional=True)
         del self.pagetable.unreferenced_pages[self.phash]
         self.phash = _randomhash()
         assert self.phash not in self.pagetable.referenced_pages
@@ -136,6 +151,8 @@ class CachePage:
             del self.pagetable.referenced_pages[self.phash]
             if self.can_revert:
                 self.revert()
+            elif self.pagetable.trace is not None:
+                self.pagetable.trace.commit_provisional_eviction(self)
             if self.phash in self.pagetable.referenced_pages or self.phash in self.pagetable.unreferenced_pages:
                 self.phash = _randomhash()
                 self.prev_hash = None
@@ -160,6 +177,8 @@ class CachePage:
             newhash = tensor_hash_checksum(self.sequence, self.prev_hash)
         assert self.ref_count > 0
         assert self.kv_position == PAGE_SIZE
+        if self.pagetable.trace is not None:
+            self.pagetable.trace.commit_provisional_eviction(self)
         del self.pagetable.referenced_pages[self.phash]
         self.phash = newhash
         self.can_revert = False
@@ -230,6 +249,7 @@ class Sequence:
         self,
         pagetable: PageTable,
         recurrent_cache: None | RecurrentCache,
+        trace_request_id: int | str | None = None,
     ):
         if self.max_cached_pages is None:
             page_hashes = self.page_hashes
@@ -248,7 +268,12 @@ class Sequence:
 
         # Allocate pages in KV cache, limit prefix caching to available recurrent states
         self.allocated_pages, self.kv_position, cached_pages, non_sequential_pages = \
-            pagetable.allocate_pages(page_hashes, new_unique_pages, recurrent_pages)
+            pagetable.allocate_pages(
+                page_hashes,
+                new_unique_pages,
+                recurrent_pages,
+                trace_request_id=trace_request_id,
+            )
 
         # Prepare block index
         self.build_block_index_tensor()
@@ -285,6 +310,9 @@ class PageTable:
         self.generator = generator
         self.cache = cache
         self.max_pages = cache.max_num_tokens // PAGE_SIZE
+        self.trace = PageTableTrace.from_env(self.max_pages)
+        self.host_page_store: HostPageStore | None = None
+        self.last_host_admission = None
 
         self.access_serial = self.max_pages
         self.referenced_pages = {}
@@ -298,6 +326,10 @@ class PageTable:
         """
         Reset the page table.
         """
+        if self.host_page_store is not None:
+            self.host_page_store.clear()
+        if self.trace is not None:
+            self.trace.reset()
         self.referenced_pages = {}
         self.unreferenced_pages = {}
         self.all_pages = []
@@ -327,6 +359,18 @@ class PageTable:
         self.last_defrag_serial = self.access_serial
 
 
+    def set_host_page_store(self, store: HostPageStore | None):
+        """Install or remove the opt-in background host cache."""
+        if self.referenced_pages:
+            raise RuntimeError("host page store can only change while no jobs are active")
+        if self.host_page_store is not None and self.host_page_store is not store:
+            self.host_page_store.close()
+        if store is not None and store.cache is not self.cache:
+            raise ValueError("host page store belongs to a different cache instance")
+        self.host_page_store = store
+        self.last_host_admission = None
+
+
     def print_page_list(self, short: bool = True):
         for cp in self.all_pages:
             if cp.phash in self.referenced_pages:
@@ -346,7 +390,8 @@ class PageTable:
         self,
         page_hashes: list,
         new_unique_pages: int,
-        recurrent_pages: list[int] | None
+        recurrent_pages: list[int] | None,
+        trace_request_id: int | str | None = None,
     ):
         """
         Allocate physical cache pages for one sequence.
@@ -359,6 +404,20 @@ class PageTable:
         """
         allocated_pages = []
         available_pages = None
+        if self.trace is not None:
+            self.trace.begin_admission(
+                trace_request_id,
+                page_hashes,
+                self.referenced_pages,
+                self.unreferenced_pages,
+            )
+        if self.host_page_store is not None:
+            return self._allocate_pages_host_l2(
+                page_hashes,
+                new_unique_pages,
+                recurrent_pages,
+            )
+        self.last_host_admission = None
 
         # Allocate whole pages
         for lp, h in enumerate(page_hashes):
@@ -440,9 +499,222 @@ class PageTable:
         return allocated_pages, kv_position, cached_pages, non_sequential_pages
 
 
-    def deallocate_pages(self, allocated_pages: list):
+    def _allocate_pages_host_l2(
+        self,
+        page_hashes: list[bytes],
+        new_unique_pages: int,
+        recurrent_pages: list[int] | None,
+    ):
+        """Plan, reserve and restore one request atomically across all cache devices."""
+        store = self.host_page_store
+        assert store is not None
+
+        plans = []
+        continuous_prefix = True
+        prefix_pages = 0
+        prefix_l1_pages = 0
+        prefix_l2_pages = 0
+        for phash in page_hashes:
+            page = self.referenced_pages.get(phash)
+            if page is None:
+                page = self.unreferenced_pages.get(phash)
+            if page is not None:
+                status = "l1" if continuous_prefix else "l1_after_gap"
+                if continuous_prefix:
+                    prefix_pages += 1
+                    prefix_l1_pages += 1
+            elif continuous_prefix and store.contains(phash):
+                status = "l2"
+                prefix_pages += 1
+                prefix_l2_pages += 1
+            else:
+                status = "cold"
+                continuous_prefix = False
+            plans.append([phash, status, page, None])
+
+        l1_unreferenced = {
+            id(page)
+            for _, status, page, _ in plans
+            if status.startswith("l1") and page.ref_count == 0
+        }
+        destination_count = (
+            sum(status in {"l2", "cold"} for _, status, _, _ in plans)
+            + new_unique_pages
+        )
+        unreferenced_required = len(l1_unreferenced) + destination_count
+        self.last_host_admission = {
+            "preflight_l1_pages": sum(status.startswith("l1") for _, status, _, _ in plans),
+            "preflight_l2_pages": sum(status == "l2" for _, status, _, _ in plans),
+            "preflight_cold_pages": sum(status == "cold" for _, status, _, _ in plans),
+            "l1_prefix_pages": prefix_l1_pages,
+            "l2_prefix_pages": prefix_l2_pages,
+            "reusable_prefix_pages": prefix_pages,
+            "cold_prompt_pages": len(page_hashes) - prefix_pages,
+            "destination_pages": destination_count,
+            "unique_pages": new_unique_pages,
+            "requested_suffix_output_pages": new_unique_pages,
+            "reserved_suffix_output_pages": 0,
+            "reserved_destination_pages": 0,
+            "reservation_failed": False,
+            "restore_attempted": False,
+            "restore_succeeded": False,
+            "restore_error": None,
+            "restored_pages": 0,
+            "spilled_pages": 0,
+            "spill_wall_seconds": 0.0,
+            "spill_cancelled_pages": 0,
+            "restore_wall_seconds": 0.0,
+        }
+        if unreferenced_required > len(self.unreferenced_pages):
+            self.last_host_admission["reservation_failed"] = True
+            raise PageReservationError(
+                f"request requires {unreferenced_required} unreferenced pages, "
+                f"only {len(self.unreferenced_pages)} are available"
+            )
+
+        l2_hashes = [phash for phash, status, _, _ in plans if status == "l2"]
+        acquired = store.acquire(l2_hashes) if l2_hashes else True
+        if not acquired:
+            for plan in plans:
+                if plan[1] == "l2":
+                    plan[1] = "cold"
+            reusable_pages = 0
+            reusable_l1_pages = 0
+            for _, status, _, _ in plans:
+                if status != "l1":
+                    break
+                reusable_pages += 1
+                reusable_l1_pages += 1
+            self.last_host_admission["l1_prefix_pages"] = reusable_l1_pages
+            self.last_host_admission["l2_prefix_pages"] = 0
+            self.last_host_admission["reusable_prefix_pages"] = reusable_pages
+            self.last_host_admission["cold_prompt_pages"] = len(page_hashes) - reusable_pages
+            l2_hashes = []
+
+        for plan in plans:
+            self.access_serial += 1
+            plan[3] = self.access_serial
+        unique_serials = []
+        for _ in range(new_unique_pages):
+            self.access_serial += 1
+            unique_serials.append(self.access_serial)
+
+        # Pin every L1 page before victim selection. This includes later pages
+        # after an ancestor gap, preserving the GPU-only allocator's overwrite
+        # behavior without allowing an earlier restore to chase them from L1.
+        for _, status, page, serial in plans:
+            if status.startswith("l1"):
+                page.add_ref(serial)
+
+        available_pages = sorted(
+            self.unreferenced_pages.values(),
+            key=lambda page: page.access_serial,
+        )
+        destinations, cancelled, spill_wait = store.prepare_gpu_reuse(
+            available_pages,
+            destination_count,
+        )
+        self.last_host_admission["spill_cancelled_pages"] = cancelled
+        self.last_host_admission["spill_wall_seconds"] = spill_wait
+        self.last_host_admission["reserved_destination_pages"] = len(destinations)
+        self.last_host_admission["reserved_suffix_output_pages"] = new_unique_pages
+
+        destination_iter = iter(destinations)
+        allocated_pages = []
+        l2_destinations = []
+        for phash, status, page, serial in plans:
+            if status.startswith("l1"):
+                allocated_pages.append(page)
+                continue
+            destination = next(destination_iter)
+            destination.add_ref_clear(serial, phash)
+            allocated_pages.append(destination)
+            if status == "l2":
+                l2_destinations.append(destination)
+
+        for serial in unique_serials:
+            destination = next(destination_iter)
+            destination.add_ref_unique(serial)
+            allocated_pages.append(destination)
+
+        restore_failed = False
+        if l2_hashes:
+            self.last_host_admission["restore_attempted"] = True
+            restore_started = time.perf_counter()
+            try:
+                records = store.restore_pages(
+                    l2_hashes,
+                    [page.page_index for page in l2_destinations],
+                )
+                for phash, destination, record in zip(l2_hashes, l2_destinations, records):
+                    if tensor_hash_checksum(record.sequence, record.prev_hash) != phash:
+                        raise RuntimeError("restored page token/hash verification failed")
+                    destination.sequence.copy_(record.sequence)
+                    destination.prev_hash = record.prev_hash
+                    destination.kv_position = PAGE_SIZE
+                self.last_host_admission["restore_succeeded"] = True
+                self.last_host_admission["restored_pages"] = len(l2_destinations)
+            except Exception as exc:
+                restore_failed = True
+                self.last_host_admission["restore_error"] = repr(exc)
+                for destination in l2_destinations:
+                    destination.sequence.zero_()
+                    destination.prev_hash = None
+                    destination.kv_position = 0
+            finally:
+                self.last_host_admission["restore_wall_seconds"] = \
+                    time.perf_counter() - restore_started
+                store.release(l2_hashes)
+            if restore_failed:
+                store.drop_pages(l2_hashes)
+
+        cached_pages = 0
         for page in allocated_pages:
+            if page.kv_position != PAGE_SIZE:
+                break
+            cached_pages += 1
+
+        # The module-global GLM indexer workspace belongs to the previously
+        # active sequence. Rehydrate it from the canonical paged sidecar on the
+        # first forward for every host-enabled cached prefix, including a pure
+        # GPU-L1 hit after another resident request ran in between.
+        if cached_pages:
+            restore_hook = getattr(
+                getattr(self.generator, "model", None),
+                "on_cache_pages_restored",
+                None,
+            )
+            if restore_hook is not None:
+                restore_hook(
+                    id(self.cache),
+                    tuple(page.page_index for page in allocated_pages[:cached_pages]),
+                    tuple(range(0, cached_pages * PAGE_SIZE, PAGE_SIZE)),
+                )
+
+        if recurrent_pages is not None:
+            max_recur = 0
+            for recurrent_page in recurrent_pages:
+                if recurrent_page < cached_pages:
+                    max_recur = recurrent_page + 1
+            cached_pages = max_recur
+
+        kv_position = cached_pages * PAGE_SIZE
+        non_sequential_pages = sum(
+            page_b.page_index != page_a.page_index + 1
+            for page_a, page_b in pairwise(allocated_pages)
+        )
+        return allocated_pages, kv_position, cached_pages, non_sequential_pages
+
+
+    def deallocate_pages(self, allocated_pages: list):
+        released = []
+        for page in allocated_pages:
+            was_referenced = page.ref_count > 0
             page.sub_ref()
+            if was_referenced and page.ref_count == 0:
+                released.append(page)
+        if self.host_page_store is not None and released:
+            self.host_page_store.queue_pages(released)
 
 
     def num_unreferenced_pages(self):
@@ -513,6 +785,12 @@ class PageTable:
         self.last_defrag_serial = self.access_serial
 
         assert not self.referenced_pages
+
+        # GPU page rotations cannot race a D2H read from the old physical
+        # index. Queued copies are optional and cancelled; already-issued
+        # copies drain before the defragmenter mutates cache tensors.
+        if self.host_page_store is not None:
+            self.host_page_store.cancel_and_drain()
 
         if debug:
             torch.cuda.synchronize()

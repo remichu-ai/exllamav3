@@ -1,6 +1,7 @@
 from __future__ import annotations
 from typing_extensions import override
 import torch
+import time
 from ..model.config import Config
 from ..util.rope import RopeSettings, RoPE
 from ..util.tensor import get_for_device, to2
@@ -10,30 +11,64 @@ from .multilinear import MultiLinear
 from ..ext import exllamav3_ext as ext
 from ..model.model_tp_alloc import TPAllocation
 from ..util import profile_opt
-import os
-from .attention_fn.bc_attn import bc_attn_enable as _bc_attn_enable, build_bc_attn, MAX_BSZ as _bc_max_bsz, MAX_QLEN as _bc_max_qlen
-
-
-def _sim_kvq_inplace(t: torch.Tensor, bits: int | None, compand_a: float):
-    """
-    Round one K or V tensor through cache quantization in place (quantize to a temporary buffer,
-    dequantize back), so an fp16 cache downstream holds exactly what a quantized cache would
-    reproduce.
-    """
-    if bits is None or bits >= 16:
-        return
-    assert t.dtype == torch.half and t.size(-1) % 32 == 0
-    tc = t.contiguous()
-    blocks = t.size(-1) // 32
-    q = torch.empty(t.shape[:-1] + (blocks * bits,), dtype = torch.int, device = t.device)
-    scales = torch.empty(t.shape[:-1] + (blocks,), dtype = torch.half, device = t.device)
-    ext.quant_cache_cont(tc, q, scales, compand_a)
-    ext.dequant_cache_cont(q, scales, tc, compand_a)
-    if tc is not t:
-        t.copy_(tc)
-
 from ..util.tensor import g_tensor_cache
 from .attention_fn import attn_dispatch
+from .minimax_m3_indexer import (
+    minimax_m3_index_decode_torch,
+    minimax_m3_index_prefill_torch,
+    minimax_m3_update_index_k_cache_torch,
+)
+from .minimax_m3_indexer_triton import (
+    has_triton as has_minimax_m3_indexer_triton,
+    minimax_m3_index_prefill_triton,
+    minimax_m3_index_prefill_fused_triton,
+    minimax_m3_index_score_triton,
+    minimax_m3_index_score_triton_parallel_blocks,
+    minimax_m3_index_topk_triton,
+    minimax_m3_index_decode_triton,
+    minimax_m3_index_decode_fused_triton,
+)
+from .minimax_m3_sparse_attn import (
+    minimax_m3_sparse_attention_prefill_triton,
+    minimax_m3_sparse_attention_prefill_kv_outer_triton,
+    minimax_m3_sparse_attention_prefill_kv_outer_fused_triton,
+    minimax_m3_sparse_attention_prefill_kv_outer_fused_state_triton,
+    minimax_m3_sparse_attention_prefill_qtile_triton,
+    minimax_m3_sparse_attention_decode_triton,
+    minimax_m3_sparse_attention_torch,
+    minimax_m3_sparse_attention_torch_sample,
+)
+
+
+def minimax_m3_index_score_dtype(params: dict) -> torch.dtype:
+    """Resolve the index-score dtype for the MiniMax-M3 sparse indexer.
+
+    Default is FP32 (the historical behavior: index-K cache stored FP32, projections
+    upcast FP16->FP32). ``minimax_m3_index_score_dtype="fp16"`` selects the Tier 1
+    low-precision path: FP16 index-K cache + FP16 tl.dot scoring (FP32 accumulate),
+    ~1.9x faster score kernel at 32k but can flip top-k ties at long context.
+    ``"fp8"`` selects the Tier 2b FP8 E4M3 path (SM89+ only): FP8 cache + FP8
+    tl.dot, a further ~1.3-1.4x over FP16. On SM86 (no FP8 hardware) it falls back
+    to FP16 so the param never errors on any GPU. See HANDOVER_low_precision_indexer.md.
+    """
+    value = params.get("minimax_m3_index_score_dtype")
+    if value is None or value == "fp32":
+        return torch.float32
+    if value == "fp16":
+        return torch.float16
+    if value == "fp8":
+        # FP8 tensor-core MMA requires SM89+ (Ada / Blackwell). SM86 (Ampere, e.g.
+        # 3090/A6000) has no FP8 hardware, so fall back to FP16 rather than erroring --
+        # the param stays meaningful on the whole fleet. The Triton FP8 tl.dot lowers
+        # to the native FP8 MMA on SM89/SM120; on SM86 it would silently fall back to
+        # FP16 emulation, so we make that explicit here.
+        cap = torch.cuda.get_device_capability()
+        if cap >= (8, 9):
+            return torch.float8_e4m3fn
+        return torch.float16
+    raise ValueError(
+        f"Unsupported minimax_m3_index_score_dtype: {value!r} (expected 'fp32', 'fp16', or 'fp8')"
+    )
 
 """
                    
@@ -71,20 +106,6 @@ def prepare_flash_attn_nc(input_ids: torch.Tensor, params: dict) -> torch.Tensor
     return input_ids
 
 
-# Rectangular (batch_shape mode) block tables are static per shape; cache them with persistent
-# device copies so they aren't rebuilt and re-uploaded every forward pass
-_block_tables = {}
-
-def _get_block_table(cache_bsz: int, pages_per_seq: int) -> torch.Tensor:
-    key = (cache_bsz, pages_per_seq)
-    bt = _block_tables.get(key)
-    if bt is None:
-        bt = torch.arange(cache_bsz * pages_per_seq, dtype = torch.int32).view(cache_bsz, pages_per_seq)
-        bt._static_dev_cache = True
-        _block_tables[key] = bt
-    return bt
-
-
 def prepare_flash_attn(input_ids: torch.Tensor, params: dict) -> torch.Tensor:
     bsz, seq_len = input_ids.shape
 
@@ -101,7 +122,8 @@ def prepare_flash_attn(input_ids: torch.Tensor, params: dict) -> torch.Tensor:
         # assert (past_len is not None) ^ (cache_seqlens is not None), "Need either past_len or cache_seqlens"
         assert bsz * cache_max_seq_len <= cache.max_num_tokens, "Cache too small for batch shape"
         cache_bsz = min(bsz, cache_bsz)
-        block_table = _get_block_table(cache_bsz, cache_max_seq_len // PAGE_SIZE)
+        num_pages = cache_bsz * cache_max_seq_len // PAGE_SIZE
+        block_table = torch.arange(num_pages, dtype = torch.int32).view(cache_bsz, cache_max_seq_len // PAGE_SIZE)
         if past_len is not None:
             cache_seqlens = torch.tensor([past_len], dtype = torch.int32).repeat(bsz)
             if position is None: position = past_len
@@ -182,7 +204,11 @@ class Attention(Module):
         full_gate: bool = False,
         tp_split_norm: bool = True,
         select_hq_bits: int = 0,
-        qbits_key: str = "bits"
+        qbits_key: str = "bits",
+        minimax_m3_sparse_block_size: int = 128,
+        minimax_m3_sparse_topk_blocks: int = 16,
+        minimax_m3_sparse_init_blocks: int = 0,
+        minimax_m3_sparse_local_blocks: int = 1,
     ):
         super().__init__(config, key, None)
 
@@ -208,6 +234,20 @@ class Attention(Module):
         self.full_gate = full_gate
         self.key_sinks = key_sinks
         self.sinks = None
+
+        self.index_q_proj = None
+        self.index_k_proj = None
+        self.index_q_norm = None
+        self.index_k_norm = None
+        self.minimax_m3_sparse_block_size = minimax_m3_sparse_block_size
+        self.minimax_m3_sparse_topk_blocks = minimax_m3_sparse_topk_blocks
+        self.minimax_m3_sparse_init_blocks = minimax_m3_sparse_init_blocks
+        self.minimax_m3_sparse_local_blocks = minimax_m3_sparse_local_blocks
+        self.minimax_m3_index_k_caches = {}
+        self._mm3_prev_topk_idx = None
+        self._mm3_idx_q_raw = None
+        self._mm3_idx_k_raw = None
+        self._mm3_topk_refresh_counter = 0
 
         if post_rope_norm:
             assert q_norm is None and k_norm is None, \
@@ -375,8 +415,6 @@ class Attention(Module):
         self.multi_kv = None
         self.multi_qg = None
         self.tp_reduce = False
-        self.dispatch_cache = {}
-        self.bc_attn = {}
 
         self.q_norm_tensor = None
         self.k_norm_tensor = None
@@ -392,7 +430,6 @@ class Attention(Module):
         self.prealloc_qg_1 = None
         self.prealloc_kvh_1 = None
         self.prealloc_kv_1 = None
-
 
     @override
     def optimizer_targets(self):
@@ -435,10 +472,7 @@ class Attention(Module):
             self.k_proj.inner.K == self.v_proj.inner.K and
             self.k_proj.inner.bias is None and
             self.v_proj.inner.bias is None and
-            self.config.infer_params.use_mgemm(
-                self.k_proj.inner.K, self.k_proj.out_features,
-                self.k_proj.inner.mul1 and self.v_proj.inner.mul1,
-            )
+            self.k_proj.inner.K >= self.config.infer_params.mgemm_K_threshold
         ):
             self.multi_kv = MultiLinear(self. device, [self.k_proj, self.v_proj])
             # Staging buffers span the padded K, not hidden_size (e.g. NemotronH 3136 -> 3200)
@@ -456,10 +490,7 @@ class Attention(Module):
             self.q_proj.inner.K == self.g_proj.inner.K and
             self.q_proj.inner.bias is None and
             self.g_proj.inner.bias is None and
-            self.config.infer_params.use_mgemm(
-                self.q_proj.inner.K, self.q_proj.out_features,
-                self.q_proj.inner.mul1 and self.g_proj.inner.mul1,
-            )
+            self.k_proj.inner.K >= self.config.infer_params.mgemm_K_threshold
         ):
             self.multi_qg = MultiLinear(self. device, [self.q_proj, self.g_proj])
             self.prealloc_qgh_1 = g_tensor_cache.get(device, (2, 1, self.q_proj.in_features), torch.half, "qgh_1")
@@ -490,8 +521,6 @@ class Attention(Module):
     def unload(self):
         super().unload()
 
-        self.bc_attn = {}
-
         for cl in self.cache_layers:
             cl.free()
 
@@ -508,6 +537,11 @@ class Attention(Module):
 
         self.q_norm_tensor = None
         self.k_norm_tensor = None
+        self.minimax_m3_index_k_caches = {}
+        self._mm3_prev_topk_idx = None
+        self._mm3_idx_q_raw = None
+        self._mm3_idx_k_raw = None
+        self._mm3_topk_refresh_counter = 0
 
         self.prealloc_qgh_1 = None
         self.prealloc_qg_1 = None
@@ -526,7 +560,7 @@ class Attention(Module):
         if self.num_kv_heads == 0:
             x = torch.zeros_like(x, dtype = self.out_dtype)
             if self.tp_reduce:
-                params["backend"].all_reduce(x, False)
+                params["backend"].all_reduce(x, False, tag = "attn_zero")
         else:
             bsz, seqlen, _ = x.shape
             attn_mode = params.get("attn_mode", "flash_attn_nc")
@@ -538,10 +572,9 @@ class Attention(Module):
                 case _:
                     raise ValueError(f"Unknown attn_mode: {attn_mode}")
             if self.tp_reduce:
-                params["backend"].all_reduce(x)
+                params["backend"].all_reduce(x, tag = "attn")
 
         return to2(x, out_dtype, self.out_dtype)
-
 
     def project_qkv(self, x: torch.Tensor, params: dict) -> tuple:
         bsz, q_len, dim = x.shape
@@ -549,14 +582,8 @@ class Attention(Module):
         if self.multi_qg is None or bsz * q_len > 32:
             q = self.q_proj.forward(x, params)
             if self.interleaved_gate:
-                if self.head_dim % 8 == 0 and q.dtype == torch.half:
-                    qg = q
-                    q = torch.empty((bsz, q_len, self.num_q_heads, self.head_dim), dtype = torch.half, device = qg.device)
-                    g = torch.empty((bsz, q_len, self.num_q_heads * self.head_dim), dtype = torch.half, device = qg.device)
-                    ext.deinterleave_qg(qg, q, g, self.head_dim)
-                else:
-                    q, g = torch.chunk(q.view(bsz, q_len, -1, self.head_dim * 2), 2, dim = -1)
-                    g = g.reshape(bsz, q_len, -1)
+                q, g = torch.chunk(q.view(bsz, q_len, -1, self.head_dim * 2), 2, dim = -1)
+                g = g.reshape(bsz, q_len, -1)
             elif self.g_proj:
                 g = self.g_proj.forward(x, params)
             else:
@@ -632,10 +659,708 @@ class Attention(Module):
         k = k.view(bsz, q_len, self.num_kv_heads, self.head_dim)
         v = v.view(bsz, q_len, self.num_kv_heads, self.head_dim)
 
+        # Proposal 8: fuse raw index Q/K matmuls into project_qkv to save
+        # separate matmul launches in project_minimax_m3_index_qk.
+        # Only pre-compute when indexer will run (flash_attn mode with cache).
+        if self.has_minimax_m3_indexer() and self.should_run_minimax_m3_indexer(params, q_len):
+            self._mm3_idx_q_raw = self.index_q_proj.forward(x, params)
+            self._mm3_idx_k_raw = self.index_k_proj.forward(x, params)
+        else:
+            self._mm3_idx_q_raw = None
+            self._mm3_idx_k_raw = None
+
         if self.v_norm is not None:
             v = self.v_norm.forward(v, params, out_dtype = torch.half)
 
         return q, k, v, g
+
+
+    def has_minimax_m3_indexer(self) -> bool:
+        return (
+            self.index_q_proj is not None and
+            self.index_k_proj is not None and
+            self.index_q_norm is not None and
+            self.index_k_norm is not None
+        )
+
+
+    def minimax_m3_sparse_attention_mode(self, params: dict) -> str | None:
+        mode = params.get("minimax_m3_sparse_attention")
+        if isinstance(mode, str):
+            mode = mode.lower()
+            if mode in ("dense", "off", "false", "none"):
+                return None
+            if mode in ("hybrid", "prefill", "prefill_triton", "triton_prefill_dense_decode"):
+                return "hybrid"
+            if mode in ("hybrid_sparse_decode", "sparse_decode"):
+                # hybrid prefill (sparse gather) + per-step-indexer sparse decode
+                # (the llama.cpp PR #24908 behaviour). Unlike plain `hybrid`, decode
+                # also runs the indexer + sparse gather so decode throughput stays
+                # flat as context grows instead of scaling with full context.
+                return "hybrid_sparse_decode"
+            if mode in ("hybrid_exact", "hybrid_dense_match", "prefill_dense_match"):
+                return "hybrid_exact"
+            if mode in ("hybrid_kv_outer", "kv_outer", "prefill_kv_outer", "kv_outer_prefill_dense_decode"):
+                return "hybrid_kv_outer"
+            if mode in ("hybrid_qtile", "qtile", "prefill_qtile", "qtile_prefill_dense_decode"):
+                return "hybrid_qtile"
+            if mode in ("triton", "auto", "true"):
+                return "triton"
+            if mode in ("ref", "reference", "torch"):
+                return "ref"
+            raise ValueError(f"Unknown minimax_m3_sparse_attention mode: {mode}")
+        if mode is True:
+            return "triton"
+        if params.get("minimax_m3_force_triton", False):
+            return "triton"
+        if params.get("minimax_m3_sparse_attention_triton", False):
+            return "triton"
+        if params.get("minimax_m3_sparse_attention_ref", False):
+            return "ref"
+        return None
+
+
+    def should_run_minimax_m3_indexer(self, params: dict, seqlen: int | None = None) -> bool:
+        sparse_mode = self.minimax_m3_sparse_attention_mode(params)
+        run_sparse_attention = (
+            not params.get("minimax_m3_dense_attn", False) and
+            sparse_mode is not None and
+            (
+                # hybrid_sparse_decode runs the per-step indexer at decode too
+                sparse_mode == "hybrid_sparse_decode" or
+                not sparse_mode.startswith("hybrid") or
+                seqlen is None or
+                seqlen > 1
+            )
+        )
+        return self.has_minimax_m3_indexer() and (
+            params.get("minimax_m3_run_indexer", False) or
+            params.get("minimax_m3_sparse_debug", False) or
+            params.get("minimax_m3_validate_topk", False) or
+            run_sparse_attention
+        )
+
+
+    def minimax_m3_cross_layer_topk_state(self, params: dict) -> tuple[dict, int]:
+        state = params.setdefault("_minimax_m3_cross_layer_topk_state", {})
+        last_layer_idx = state.get("last_layer_idx")
+        if last_layer_idx is not None and last_layer_idx >= self.layer_idx:
+            state.clear()
+        ordinal = state.get("next_sparse_ordinal", 0)
+        state["next_sparse_ordinal"] = ordinal + 1
+        state["last_layer_idx"] = self.layer_idx
+        return state, ordinal
+
+
+    def should_profile_minimax_m3_decode(self, params: dict, seqlen: int) -> bool:
+        profile = params.get("minimax_m3_decode_profile", False)
+        if seqlen != 1 or not profile:
+            return False
+        if isinstance(profile, bool):
+            return profile
+        if isinstance(profile, int):
+            return self.layer_idx == profile
+        if isinstance(profile, (list, tuple, set)):
+            return self.layer_idx in profile
+        return False
+
+    def profile_minimax_m3_decode_cuda(self, params: dict, name: str, seqlen: int, fn):
+        if not self.should_profile_minimax_m3_decode(params, seqlen):
+            return fn()
+
+        start = torch.cuda.Event(enable_timing=True)
+        end = torch.cuda.Event(enable_timing=True)
+        with torch.cuda.device(self.device):
+            start.record()
+            result = fn()
+            end.record()
+            end.synchronize()
+        elapsed_ms = start.elapsed_time(end)
+
+        stats = params.setdefault("_minimax_m3_decode_profile_stats", {})
+        phase = stats.setdefault(name, {"ms": 0.0, "count": 0, "max_ms": 0.0, "layers": {}})
+        phase["ms"] += elapsed_ms
+        phase["count"] += 1
+        phase["max_ms"] = max(phase["max_ms"], elapsed_ms)
+        layer_key = str(self.layer_idx)
+        layer = phase["layers"].setdefault(layer_key, {"ms": 0.0, "count": 0, "max_ms": 0.0})
+        layer["ms"] += elapsed_ms
+        layer["count"] += 1
+        layer["max_ms"] = max(layer["max_ms"], elapsed_ms)
+        return result
+
+    def should_profile_minimax_m3_indexer(self, params: dict) -> bool:
+        profile = params.get("minimax_m3_indexer_profile", False)
+        if not profile:
+            return False
+        if isinstance(profile, bool):
+            return profile
+        if isinstance(profile, int):
+            return self.layer_idx == profile
+        if isinstance(profile, (list, tuple, set)):
+            return self.layer_idx in profile
+        return False
+
+    def profile_minimax_m3_indexer_cuda(self, params: dict, name: str, fn):
+        if not self.should_profile_minimax_m3_indexer(params):
+            return fn()
+
+        start = torch.cuda.Event(enable_timing=True)
+        end = torch.cuda.Event(enable_timing=True)
+        with torch.cuda.device(self.device):
+            torch.cuda.synchronize()
+            wall_start = time.perf_counter()
+            start.record()
+            result = fn()
+            end.record()
+            end.synchronize()
+        wall_ms = (time.perf_counter() - wall_start) * 1000.0
+        cuda_ms = start.elapsed_time(end)
+
+        stats = params.setdefault("_minimax_m3_indexer_profile_stats", {})
+        phase = stats.setdefault(name, {"cuda_ms": 0.0, "wall_ms": 0.0, "count": 0, "max_cuda_ms": 0.0, "max_wall_ms": 0.0, "layers": {}})
+        phase["cuda_ms"] += cuda_ms
+        phase["wall_ms"] += wall_ms
+        phase["count"] += 1
+        phase["max_cuda_ms"] = max(phase["max_cuda_ms"], cuda_ms)
+        phase["max_wall_ms"] = max(phase["max_wall_ms"], wall_ms)
+        layer_key = str(self.layer_idx)
+        layer = phase["layers"].setdefault(layer_key, {"cuda_ms": 0.0, "wall_ms": 0.0, "count": 0, "max_cuda_ms": 0.0, "max_wall_ms": 0.0})
+        layer["cuda_ms"] += cuda_ms
+        layer["wall_ms"] += wall_ms
+        layer["count"] += 1
+        layer["max_cuda_ms"] = max(layer["max_cuda_ms"], cuda_ms)
+        layer["max_wall_ms"] = max(layer["max_wall_ms"], wall_ms)
+        return result
+
+
+    @staticmethod
+    def _minimax_m3_debug_indices(value, limit: int, default: list[int]) -> list[int]:
+        if value is None:
+            return [idx for idx in default if -limit <= idx < limit]
+        if isinstance(value, str):
+            items = [item.strip() for item in value.split(",") if item.strip()]
+            return [int(item) for item in items]
+        if isinstance(value, int):
+            return [value]
+        return [int(item) for item in value]
+
+    def maybe_compare_minimax_m3_sparse_ref(
+        self,
+        params: dict,
+        q: torch.Tensor,
+        o: torch.Tensor,
+        cache,
+        cache_idx: int,
+        cache_instance: int | None,
+        block_table: torch.Tensor,
+        cache_seqlens: torch.Tensor,
+        topk: torch.Tensor,
+        sparse_block_size: int,
+        sm_scale: float,
+    ) -> None:
+        compare_layer = params.get("minimax_m3_sparse_ref_compare_layer")
+        if compare_layer is None:
+            return
+        if compare_layer != "all" and int(compare_layer) != self.layer_idx:
+            return
+        compare_q_len = params.get("minimax_m3_sparse_ref_compare_q_len")
+        if compare_q_len is not None and q.shape[1] != int(compare_q_len):
+            return
+
+        compare_once_key = f"_minimax_m3_sparse_ref_compared_{self.layer_idx}"
+        if params.get("minimax_m3_sparse_ref_compare_once", True) and params.get(compare_once_key):
+            return
+        params[compare_once_key] = True
+
+        query_indices = self._minimax_m3_debug_indices(
+            params.get("minimax_m3_sparse_ref_compare_queries"),
+            q.shape[1],
+            [0, q.shape[1] - 1] if q.shape[1] > 1 else [0],
+        )
+        head_indices = self._minimax_m3_debug_indices(
+            params.get("minimax_m3_sparse_ref_compare_heads"),
+            q.shape[2],
+            [0, q.shape[2] // 2, q.shape[2] - 1],
+        )
+        ref, sample_indices = minimax_m3_sparse_attention_torch_sample(
+            q,
+            cache,
+            cache_idx,
+            cache_instance,
+            block_table,
+            cache_seqlens,
+            topk,
+            sparse_block_size,
+            query_indices,
+            head_indices,
+            sm_scale,
+        )
+        if ref.numel() == 0:
+            print(
+                "MINIMAX_M3_SPARSE_REF_COMPARE "
+                f"layer={self.layer_idx} q_len={q.shape[1]} samples=0"
+            )
+            return
+        actual = torch.stack([o[batch_idx, query_idx, q_head] for batch_idx, query_idx, q_head in sample_indices], dim=0)
+        diff = (actual.float() - ref.float()).abs()
+        max_abs = float(diff.max().item())
+        mean_abs = float(diff.mean().item())
+        print(
+            "MINIMAX_M3_SPARSE_REF_COMPARE "
+            f"layer={self.layer_idx} q_len={q.shape[1]} "
+            f"cache_seqlens={cache_seqlens.detach().cpu().tolist()} "
+            f"samples={sample_indices} max_abs={max_abs:.6g} mean_abs={mean_abs:.6g}"
+        )
+    def project_minimax_m3_index_qk(
+        self,
+        x: torch.Tensor,
+        params: dict,
+        position: int,
+        positions: torch.Tensor | None,
+        position_ids: torch.Tensor | None,
+        inv_freq: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        bsz, q_len, _ = x.shape
+        index_dim = self.index_k_proj.out_features_unpadded
+        num_index_heads = self.index_q_proj.out_features_unpadded // index_dim
+
+        if self._mm3_idx_q_raw is not None:
+            index_q = self._mm3_idx_q_raw.view(bsz, q_len, num_index_heads, index_dim)
+            index_k = self._mm3_idx_k_raw.view(bsz, q_len, index_dim)
+            self._mm3_idx_q_raw = None
+            self._mm3_idx_k_raw = None
+        else:
+            index_q = self.index_q_proj.forward(x, params).view(bsz, q_len, num_index_heads, index_dim)
+            index_k = self.index_k_proj.forward(x, params).view(bsz, q_len, index_dim)
+        index_q = self.index_q_norm.forward(index_q, params, out_dtype = torch.half)
+        index_k = self.index_k_norm.forward(index_k, params, out_dtype = torch.half)
+
+        if self.rope:
+            index_q, index_k_heads = self.rope.apply(
+                index_q,
+                index_k.unsqueeze(2),
+                position,
+                positions,
+                position_ids,
+                False,
+                None,
+                None,
+                self.norm_eps,
+                self.norm_constant_bias,
+                inv_freq,
+                self.post_rope_norm
+            )
+            index_k = index_k_heads.squeeze(2)
+
+        # Low-precision indexer: the projections output FP16 after the norms/RoPE. By
+        # default the index score dtype is FP32, so we upcast here to preserve the
+        # historical FP32 behavior exactly (the O(N) score stage was always FP32-
+        # accumulated). The opt-in low-precision dtypes keep index_q/index_k in their
+        # target dtype so the Triton score kernels' tl.dot lowers to the matching
+        # tensor-core MMA (FP32 accumulate), shrinking the memory traffic of the
+        # memory-bound score stage:
+        #   - "fp16" (Tier 1, all archs): FP16 cache + FP16 tl.dot, ~1.9x faster score
+        #     kernel at 32k. Opt-in because FP16 rounding can flip top-k ties at long
+        #     context (full 3.0bpw 32k greedy diverges from FP32 at decode step 9; see
+        #     experiment_result.md 2026-07-02 Tier 1 entry).
+        #   - "fp8"  (Tier 2b, SM89+ only): FP8 E4M3 cache + FP8 tl.dot, a further
+        #     ~1.3-1.4x over FP16 (~2.5-2.7x over FP32). Resolved to FP16 on SM86.
+        #     Higher quantization noise than FP16, so top-k flips are more likely; this
+        #     is the experimental path being validated. See HANDOVER_low_precision_indexer.md.
+        score_dtype = minimax_m3_index_score_dtype(params)
+        if score_dtype == torch.float32:
+            return index_q.float(), index_k.float()
+        if score_dtype == torch.float8_e4m3fn:
+            # torch .to() for fp8_e4m3fn does a saturating cast (clamps to [-448, 448]).
+            # Post-RMSNorm index q/k are unit-RMS (max abs ~4-5), so no values saturate.
+            return index_q.to(torch.float8_e4m3fn), index_k.to(torch.float8_e4m3fn)
+        # FP16
+        return index_q, index_k
+
+
+
+    def get_minimax_m3_index_k_cache(
+        self,
+        cache,
+        index_dim: int,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        cache_key = (id(cache), dtype)
+        index_cache = self.minimax_m3_index_k_caches.get(cache_key)
+        if index_cache is None:
+            max_num_tokens = cache.max_num_tokens
+            # The index-K side cache is only read by the block-score stage (tl.dot / torch
+            # einsum), never by the main attention path. dtype is chosen by
+            # minimax_m3_index_score_dtype (FP32 by default = historical behavior; FP16/FP8
+            # for the opt-in low-precision paths). See HANDOVER_low_precision_indexer.md.
+            index_cache = torch.zeros(
+                (max_num_tokens // PAGE_SIZE, PAGE_SIZE, index_dim),
+                dtype = dtype,
+                device = self.device,
+            )
+            self.minimax_m3_index_k_caches[cache_key] = index_cache
+        return index_cache
+
+
+    def run_minimax_m3_indexer(
+        self,
+        x: torch.Tensor,
+        params: dict,
+        cache,
+        block_table: torch.Tensor,
+        cache_seqlens: torch.Tensor,
+        position: int,
+        positions: torch.Tensor | None,
+        position_ids: torch.Tensor | None,
+        inv_freq: torch.Tensor | None,
+    ) -> torch.Tensor:
+        def maybe_force_last_block(topk_: torch.Tensor) -> torch.Tensor:
+            if not params.get("minimax_m3_force_last_block", False):
+                return topk_
+            return self.force_minimax_m3_topk_last_block(topk_, cache_seqlens, q_len)
+
+        bsz, q_len, _ = x.shape
+        index_q, index_k = self.profile_minimax_m3_indexer_cuda(
+            params,
+            "project_index_qk",
+            lambda: self.project_minimax_m3_index_qk(
+                x,
+                params,
+                position,
+                positions,
+                position_ids,
+                inv_freq,
+            ),
+        )
+        index_k_cache = self.get_minimax_m3_index_k_cache(cache, index_k.shape[-1], index_k.dtype)
+        self.profile_minimax_m3_indexer_cuda(params, "update_index_k_cache", lambda: minimax_m3_update_index_k_cache_torch(index_k_cache, index_k, block_table, cache_seqlens))
+
+        flat_index_q = index_q.reshape(bsz * q_len, index_q.shape[2], index_q.shape[3])
+        seq_lens = cache_seqlens + q_len
+        max_seq_len = block_table.shape[1] * PAGE_SIZE
+        refresh_interval = params.get("minimax_m3_sparse_topk_refresh_interval", 1)
+        if q_len == 1:
+            if refresh_interval > 1:
+                self._mm3_topk_refresh_counter += 1
+                if self._mm3_topk_refresh_counter > 1 and self._mm3_topk_refresh_counter % refresh_interval != 0:
+                    # Reuse previous topk — indexer is skipped entirely
+                    topk = maybe_force_last_block(self._mm3_prev_topk_idx)
+                    params.setdefault("minimax_m3_topk", {})[self.layer_idx] = topk
+                    return topk
+            cross_layer_freq = int(params.get("minimax_m3_sparse_cross_layer_freq", 1) or 1)
+            cross_layer_state = None
+            if cross_layer_freq > 1:
+                cross_layer_state, sparse_ordinal = self.minimax_m3_cross_layer_topk_state(params)
+                if sparse_ordinal % cross_layer_freq != 0:
+                    prev_topk = cross_layer_state.get("topk")
+                    if prev_topk is not None:
+                        topk = maybe_force_last_block(prev_topk)
+                        params.setdefault("minimax_m3_topk", {})[self.layer_idx] = topk
+                        if refresh_interval > 1:
+                            self._mm3_prev_topk_idx = topk
+                        return topk
+            # Fall through: run indexer normally on first step or refresh step
+            decode_indexer_backend = params.get("minimax_m3_decode_indexer_backend")
+            if decode_indexer_backend is None:
+                # Default to the unfused two-kernel Triton indexer for hybrid_sparse_decode.
+                # The unfused parallel_blocks score kernel spreads the per-block scan across
+                # ~max_sparse_blocks CTAs (256 at 32k) instead of the fused kernel's
+                # batch*num_index_heads (=4 at bsz1) CTAs, so it is ~2.7x faster at 32k
+                # (33.3 vs 12.4 tok/s) and ~13.8x faster per score+topk layer, with
+                # byte-identical output. The fp32-index-cache shared-memory pressure that
+                # originally forced the triton-fused default was fixed by the num_warps=8,
+                # num_stages=1 pinning (commit 00ae0c7); triton-fused is retained as opt-in.
+                sparse_mode = self.minimax_m3_sparse_attention_mode(params)
+                decode_indexer_backend = "triton" if sparse_mode == "hybrid_sparse_decode" else "torch"
+            if decode_indexer_backend == "triton":
+                score_backend = params.get("minimax_m3_index_score_backend", "parallel_blocks")
+                with torch.cuda.device(flat_index_q.device):
+                    topk = self.profile_minimax_m3_indexer_cuda(
+                        params,
+                        "decode_indexer_triton",
+                        lambda: minimax_m3_index_decode_triton(
+                            flat_index_q,
+                            index_k_cache,
+                            block_table,
+                            seq_lens,
+                            max_seq_len,
+                            topk = self.minimax_m3_sparse_topk_blocks,
+                            init_blocks = self.minimax_m3_sparse_init_blocks,
+                            local_blocks = self.minimax_m3_sparse_local_blocks,
+                            sparse_block_size = self.minimax_m3_sparse_block_size,
+                            score_backend = score_backend,
+                        ),
+                    )
+            elif decode_indexer_backend == "triton-fused":
+                with torch.cuda.device(flat_index_q.device):
+                    topk = self.profile_minimax_m3_indexer_cuda(
+                        params,
+                        "decode_indexer_fused",
+                        lambda: minimax_m3_index_decode_fused_triton(
+                            flat_index_q,
+                            index_k_cache,
+                            block_table,
+                            seq_lens,
+                            max_seq_len,
+                            topk = self.minimax_m3_sparse_topk_blocks,
+                            init_blocks = self.minimax_m3_sparse_init_blocks,
+                            local_blocks = self.minimax_m3_sparse_local_blocks,
+                            sparse_block_size = self.minimax_m3_sparse_block_size,
+                        ),
+                    )
+            elif decode_indexer_backend == "torch":
+                topk = self.profile_minimax_m3_indexer_cuda(
+                    params,
+                    "decode_indexer_torch",
+                    lambda: minimax_m3_index_decode_torch(
+                        flat_index_q,
+                        index_k_cache,
+                        block_table,
+                        seq_lens,
+                        max_seq_len,
+                        topk = self.minimax_m3_sparse_topk_blocks,
+                        init_blocks = self.minimax_m3_sparse_init_blocks,
+                        local_blocks = self.minimax_m3_sparse_local_blocks,
+                        sparse_block_size = self.minimax_m3_sparse_block_size,
+                    ),
+                )
+            else:
+                raise ValueError(f"Unsupported MiniMax-M3 decode indexer backend: {decode_indexer_backend}")
+        else:
+            # Reset topk reuse state on new prefill
+            self._mm3_topk_refresh_counter = 0
+            self._mm3_prev_topk_idx = None
+            params.pop("_minimax_m3_cross_layer_topk_state", None)
+            metadata_cache = params.setdefault("_minimax_m3_indexer_metadata", {})
+            cu_device_key = (x.device.type, x.device.index, bsz, q_len)
+            cu_seqlens_q = metadata_cache.get(("cu_seqlens_q", cu_device_key))
+            if cu_seqlens_q is None:
+                cu_seqlens_q = torch.arange(
+                    0,
+                    (bsz + 1) * q_len,
+                    q_len,
+                    dtype = torch.int32,
+                    device = x.device,
+                )
+                metadata_cache[("cu_seqlens_q", cu_device_key)] = cu_seqlens_q
+            indexer_backend = params.get("minimax_m3_indexer_backend")
+            if indexer_backend is None:
+                # The unfused score+topk Triton path (parallel_blocks) is ~16-19x faster
+                # than triton-fused-prefill at typical MiniMax-M3 shapes, and the score
+                # kernels now pin num_warps/num_stages so they fit Blackwell shared memory.
+                # triton-fused-prefill is retained as an explicit opt-in.
+                indexer_backend = "triton" if has_minimax_m3_indexer_triton else "torch"
+            if indexer_backend == "triton":
+                triton_device = flat_index_q.device
+                triton_device_key = (triton_device.type, triton_device.index)
+                triton_metadata = metadata_cache.setdefault(("triton", triton_device_key), {})
+                triton_block_table = triton_metadata.get("block_table")
+                if triton_block_table is None:
+                    triton_block_table = block_table.to(triton_device, non_blocking=True)
+                    triton_metadata["block_table"] = triton_block_table
+                triton_seq_lens = triton_metadata.get("seq_lens")
+                if triton_seq_lens is None:
+                    triton_seq_lens = seq_lens.to(triton_device, non_blocking=True)
+                    triton_metadata["seq_lens"] = triton_seq_lens
+                triton_cache_seqlens = triton_metadata.get("cache_seqlens")
+                if triton_cache_seqlens is None:
+                    triton_cache_seqlens = cache_seqlens.to(triton_device, non_blocking=True)
+                    triton_metadata["cache_seqlens"] = triton_cache_seqlens
+                with torch.cuda.device(triton_device):
+                    if self.should_profile_minimax_m3_indexer(params):
+                        score_fn = minimax_m3_index_score_triton
+                        score_backend = params.get("minimax_m3_index_score_backend", "parallel_blocks")
+                        if score_backend == "parallel_blocks":
+                            score_fn = minimax_m3_index_score_triton_parallel_blocks
+                        elif score_backend != "serial":
+                            raise ValueError(f"Unsupported MiniMax-M3 index score backend: {score_backend}")
+                        score_profile_name = "score_blocks_triton"
+                        if score_backend != "serial":
+                            score_profile_name = f"score_blocks_triton_{score_backend}"
+                        score = self.profile_minimax_m3_indexer_cuda(
+                            params,
+                            score_profile_name,
+                            lambda: score_fn(
+                                flat_index_q,
+                                index_k_cache,
+                                triton_block_table,
+                                cu_seqlens_q,
+                                triton_seq_lens,
+                                triton_cache_seqlens,
+                                q_len,
+                                max_seq_len,
+                                self.minimax_m3_sparse_block_size,
+                            ),
+                        )
+                        topk = self.profile_minimax_m3_indexer_cuda(
+                            params,
+                            "topk_select_triton",
+                            lambda: minimax_m3_index_topk_triton(
+                                score,
+                                cu_seqlens_q,
+                                triton_cache_seqlens,
+                                q_len,
+                                self.minimax_m3_sparse_topk_blocks,
+                                self.minimax_m3_sparse_init_blocks,
+                                self.minimax_m3_sparse_local_blocks,
+                                self.minimax_m3_sparse_block_size,
+                            ),
+                        )
+                    else:
+                        topk = minimax_m3_index_prefill_triton(
+                            flat_index_q,
+                            index_k_cache,
+                            triton_block_table,
+                            cu_seqlens_q,
+                            triton_seq_lens,
+                            triton_cache_seqlens,
+                            q_len,
+                            max_seq_len,
+                            topk = self.minimax_m3_sparse_topk_blocks,
+                            init_blocks = self.minimax_m3_sparse_init_blocks,
+                            local_blocks = self.minimax_m3_sparse_local_blocks,
+                            sparse_block_size = self.minimax_m3_sparse_block_size,
+                            score_backend = params.get("minimax_m3_index_score_backend", "parallel_blocks"),
+                        )
+            elif indexer_backend == "triton-fused-prefill":
+                triton_device = flat_index_q.device
+                triton_device_key = (triton_device.type, triton_device.index)
+                triton_metadata = metadata_cache.setdefault(("triton", triton_device_key), {})
+                triton_block_table = triton_metadata.get("block_table")
+                if triton_block_table is None:
+                    triton_block_table = block_table.to(triton_device, non_blocking=True)
+                    triton_metadata["block_table"] = triton_block_table
+                triton_seq_lens = triton_metadata.get("seq_lens")
+                if triton_seq_lens is None:
+                    triton_seq_lens = seq_lens.to(triton_device, non_blocking=True)
+                    triton_metadata["seq_lens"] = triton_seq_lens
+                triton_cache_seqlens = triton_metadata.get("cache_seqlens")
+                if triton_cache_seqlens is None:
+                    triton_cache_seqlens = cache_seqlens.to(triton_device, non_blocking=True)
+                    triton_metadata["cache_seqlens"] = triton_cache_seqlens
+                with torch.cuda.device(triton_device):
+                    topk = minimax_m3_index_prefill_fused_triton(
+                        flat_index_q,
+                        index_k_cache,
+                        triton_block_table,
+                        cu_seqlens_q,
+                        triton_seq_lens,
+                        triton_cache_seqlens,
+                        q_len,
+                        max_seq_len,
+                        topk = self.minimax_m3_sparse_topk_blocks,
+                        init_blocks = self.minimax_m3_sparse_init_blocks,
+                        local_blocks = self.minimax_m3_sparse_local_blocks,
+                        sparse_block_size = self.minimax_m3_sparse_block_size,
+                    )
+            elif indexer_backend == "torch":
+                topk = minimax_m3_index_prefill_torch(
+                    flat_index_q,
+                    index_k_cache,
+                    block_table,
+                    cu_seqlens_q,
+                    seq_lens,
+                    cache_seqlens,
+                    q_len,
+                    max_seq_len,
+                    topk = self.minimax_m3_sparse_topk_blocks,
+                    init_blocks = self.minimax_m3_sparse_init_blocks,
+                    local_blocks = self.minimax_m3_sparse_local_blocks,
+                    sparse_block_size = self.minimax_m3_sparse_block_size,
+                )
+            else:
+                raise ValueError(f"Unsupported MiniMax-M3 indexer backend: {indexer_backend}")
+
+        topk = maybe_force_last_block(topk)
+        params.setdefault("minimax_m3_topk", {})[self.layer_idx] = topk
+        if q_len == 1 and params.get("minimax_m3_sparse_cross_layer_freq", 1) > 1:
+            if cross_layer_state is None:
+                cross_layer_state, _ = self.minimax_m3_cross_layer_topk_state(params)
+            cross_layer_state["topk"] = topk
+        # Store topk for potential reuse on next decode steps
+        if refresh_interval > 1:
+            self._mm3_prev_topk_idx = topk
+        return topk
+
+
+    def force_minimax_m3_topk_last_block(
+        self,
+        topk: torch.Tensor,
+        cache_seqlens: torch.Tensor,
+        q_len: int,
+    ) -> torch.Tensor:
+        """Reserve the final top-k slot for the causal local sparse block.
+
+        This diagnostic mode lets long-context runs test whether looping is
+        caused by a missing current/local block. Earlier slots become the
+        non-local budget; duplicate local-block entries there are nulled so the
+        sparse attention kernel does not attend to the same block twice.
+        """
+        if topk.shape[-1] == 0:
+            return topk
+
+        batch = cache_seqlens.shape[0]
+        total_q = batch * q_len
+        if topk.shape[1] != total_q:
+            raise ValueError(
+                "MiniMax-M3 force-last-block expected topk total_q "
+                f"{total_q}, got {topk.shape[1]}"
+            )
+
+        device = topk.device
+        offsets = torch.arange(q_len, dtype=torch.long, device=device)
+        prefix = cache_seqlens.to(device=device, dtype=torch.long)[:, None]
+        local_blocks = ((prefix + offsets[None, :]) // self.minimax_m3_sparse_block_size).reshape(total_q)
+        local_blocks_i32 = local_blocks.to(dtype=torch.int32)
+
+        forced = topk.clone()
+        if forced.shape[-1] > 1:
+            local_view = local_blocks_i32.view(1, total_q, 1)
+            forced[:, :, :-1] = forced[:, :, :-1].masked_fill(forced[:, :, :-1] == local_view, -1)
+        forced[:, :, -1] = local_blocks_i32.view(1, total_q)
+        return forced.contiguous()
+
+
+    def should_run_minimax_m3_sparse_attention_ref(self, params: dict) -> bool:
+        return (
+            self.has_minimax_m3_indexer() and
+            not params.get("minimax_m3_dense_attn", False) and
+            self.minimax_m3_sparse_attention_mode(params) == "ref"
+        )
+
+
+    def should_run_minimax_m3_hybrid_exact_sparse_prefill(
+        self,
+        seqlen: int | None,
+        cache_seqlens: torch.Tensor | None,
+    ) -> bool:
+        if seqlen is None or seqlen <= 1 or cache_seqlens is None:
+            return False
+        max_visible_len = int(cache_seqlens.max().item()) + seqlen
+        visible_blocks = (max_visible_len + self.minimax_m3_sparse_block_size - 1) // self.minimax_m3_sparse_block_size
+        return visible_blocks <= self.minimax_m3_sparse_topk_blocks
+    def should_run_minimax_m3_sparse_attention_triton(
+        self,
+        params: dict,
+        seqlen: int | None = None,
+        cache_seqlens: torch.Tensor | None = None,
+    ) -> bool:
+        sparse_mode = self.minimax_m3_sparse_attention_mode(params)
+        if not (
+            self.has_minimax_m3_indexer() and
+            not params.get("minimax_m3_dense_attn", False) and
+            sparse_mode is not None
+        ):
+            return False
+        if sparse_mode == "triton":
+            return True
+        if sparse_mode == "hybrid_sparse_decode":
+            # sparse at both prefill (gather) and decode (per-step indexer)
+            return True
+        if sparse_mode == "hybrid_exact":
+            return self.should_run_minimax_m3_hybrid_exact_sparse_prefill(seqlen, cache_seqlens)
+        return sparse_mode.startswith("hybrid") and (seqlen is None or seqlen > 1)
 
 
     def project_o(self, o: torch.Tensor, bsz: int, seqlen: int, params: dict) -> torch.Tensor:
@@ -678,7 +1403,7 @@ class Attention(Module):
         pad_to = (numel + 7) // 8 * 8
         if pad_to > numel:
             qk_sq_sum = torch.nn.functional.pad(qk_sq_sum, (0, pad_to - numel))
-        backend.all_reduce(qk_sq_sum)
+        backend.all_reduce(qk_sq_sum, tag = "attn_span_heads_norm")
         # Extract back (first half is q, second half is k)
         half = bsz * seq_len
         q_sq_sum = qk_sq_sum[:half].view(bsz, seq_len, 1)
@@ -720,7 +1445,6 @@ class Attention(Module):
         inv_freq = get_for_device(params, "inv_freq", self.device, None)
         cu_seqlens = get_for_device(params, "cu_seqlens", self.device, None) if self.use_cu_seqlens else None
         max_seqlen = params["max_seqlen"] if cu_seqlens is not None else None
-        simulate_kv_quant = params.get("sim_kvq", None)
 
         q, k, v, g = self.project_qkv(x, params)
 
@@ -752,12 +1476,6 @@ class Attention(Module):
                 self.post_rope_norm
             )
 
-        if simulate_kv_quant:
-            # (k_bits, v_bits) or (k_bits, v_bits, compand_a)
-            sq_ca = simulate_kv_quant[2] if len(simulate_kv_quant) > 2 else 0.0
-            _sim_kvq_inplace(k, simulate_kv_quant[0], sq_ca)
-            _sim_kvq_inplace(v, simulate_kv_quant[1], sq_ca)
-
         o = attn_dispatch(
             q = q,
             k = k,
@@ -769,7 +1487,6 @@ class Attention(Module):
             window_size = self.sliding_window,
             softcap = self.logit_softcapping,
             sinks = self.sinks,
-            dispatch_cache = self.dispatch_cache,
         )
 
         if self.headwise_gate: ext.mul_sigmoid_broadcast_(o, g)
@@ -778,34 +1495,6 @@ class Attention(Module):
 
         o = self.project_o(o, bsz, seqlen, params)
         return o
-
-
-    def bc_attn_step(self, x, cache, params, block_table, cache_seqlens):
-        """
-        Graph-captured decode attention block (projections through o_proj as one C++ call,
-        replayed as one CUDA graph after warmup). Returns the block output, or None when the
-        call must take the regular python path.
-        """
-        from ..cache import CacheLayer
-
-        if cache is None or x.dtype != torch.float16 or not x.is_contiguous():
-            return None
-        if params.get("sim_kvq") is not None:
-            return None
-        positions = get_for_device(params, "positions", self.device, None)
-        position_ids = get_for_device(params, "position_ids", self.device, None)
-        inv_freq = get_for_device(params, "inv_freq", self.device, None)
-        position = params.get("position", 0)
-
-        layer = cache if isinstance(cache, CacheLayer) else cache.layers[self.layer_idx, params.get("layer_instance") or 0]
-        key = id(layer)
-        bca = self.bc_attn.get(key)
-        if bca is None:
-            bca = self.bc_attn[key] = (build_bc_attn(self, layer) or False)
-        if bca is False:
-            return None
-        return bca.step(x, cache_seqlens, block_table, position, positions, position_ids, inv_freq,
-                        causal = params.get("causal", True))
 
 
     def decode_flash_attn(
@@ -828,19 +1517,22 @@ class Attention(Module):
         inv_freq = get_for_device(params, "inv_freq", self.device, None)
         causal = params.get("causal", True)
         non_causal_spans = params.get("non_causal_spans")
-        simulate_kv_quant = params.get("sim_kvq", None)
 
-        # Graph-captured C++ path for the whole decode attention block (causality is baked
-        # into the slot kernels, so non-causal callers like the DFlash draft graph too)
-        if (
-            _bc_attn_enable and non_causal_spans is None and
-            bsz <= _bc_max_bsz and seqlen <= _bc_max_qlen
-        ):
-            o = self.bc_attn_step(x, cache, params, block_table, cache_seqlens)
-            if o is not None:
-                return o
+        # === FUSED DECODE PATH: combine QKV projection + attention for single-token hybrid decode ===
+        # Only active when seqlen==1, no sparse/indexer path is taken (standard hybrid decode),
+        # and profiling is disabled (to keep comparison meaningful).
+        if (seqlen == 1 and
+            not self.should_run_minimax_m3_indexer(params, seqlen) and
+            not self.should_run_minimax_m3_sparse_attention_triton(params, seqlen, cache_seqlens) and
+            not self.should_run_minimax_m3_sparse_attention_ref(params) and
+            not self.should_profile_minimax_m3_decode(params, seqlen)):
+            return self.fused_qkv_decode_flash_attn(x, bsz, seqlen, params)
 
-        q, k, v, g = self.project_qkv(x, params)
+        profile_decode = self.should_profile_minimax_m3_decode(params, seqlen)
+        if profile_decode:
+            q, k, v, g = self.profile_minimax_m3_decode_cuda(params, "project_qkv", seqlen, lambda: self.project_qkv(x, params))
+        else:
+            q, k, v, g = self.project_qkv(x, params)
 
         # Optional addend to V tensor (e.g. value embeddings)
         if self.ve_gate:
@@ -870,11 +1562,364 @@ class Attention(Module):
                 self.post_rope_norm
             )
 
-        if simulate_kv_quant:
-            # (k_bits, v_bits) or (k_bits, v_bits, compand_a)
-            sq_ca = simulate_kv_quant[2] if len(simulate_kv_quant) > 2 else 0.0
-            _sim_kvq_inplace(k, simulate_kv_quant[0], sq_ca)
-            _sim_kvq_inplace(v, simulate_kv_quant[1], sq_ca)
+        if self.should_run_minimax_m3_indexer(params, seqlen):
+            if profile_decode:
+                self.profile_minimax_m3_decode_cuda(
+                    params,
+                    "indexer",
+                    seqlen,
+                    lambda: self.run_minimax_m3_indexer(
+                        x,
+                        params,
+                        cache,
+                        block_table,
+                        cache_seqlens,
+                        position,
+                        positions,
+                        position_ids,
+                        inv_freq,
+                    ),
+                )
+            else:
+                self.run_minimax_m3_indexer(
+                    x,
+                    params,
+                    cache,
+                    block_table,
+                    cache_seqlens,
+                    position,
+                    positions,
+                    position_ids,
+                    inv_freq,
+                )
+
+        if self.should_run_minimax_m3_sparse_attention_triton(params, seqlen, cache_seqlens):
+            topk = params["minimax_m3_topk"][self.layer_idx]
+            if seqlen > 1:
+                sparse_mode = self.minimax_m3_sparse_attention_mode(params)
+                if sparse_mode == "hybrid_kv_outer" and seqlen % self.minimax_m3_sparse_block_size == 0:
+                    kv_outer_profile = params.get("minimax_m3_sparse_kv_outer_profile", False)
+                    if isinstance(kv_outer_profile, int) and not isinstance(kv_outer_profile, bool):
+                        kv_outer_profile = self.layer_idx == kv_outer_profile
+                    elif isinstance(kv_outer_profile, (list, tuple, set)):
+                        kv_outer_profile = self.layer_idx in kv_outer_profile
+                    kv_outer_func = minimax_m3_sparse_attention_prefill_kv_outer_triton
+                    kv_outer_kwargs = {
+                        "block_q": params.get("minimax_m3_sparse_kv_outer_block_q", 4),
+                        "block_d": params.get("minimax_m3_sparse_kv_outer_block_d"),
+                        "deduplicate_blocks": params.get("minimax_m3_sparse_kv_outer_deduplicate", False),
+                    }
+                    if params.get("minimax_m3_sparse_kv_outer_fused_state", False):
+                        kv_outer_func = minimax_m3_sparse_attention_prefill_kv_outer_fused_state_triton
+                        kv_outer_kwargs = {
+                            "block_q": params.get("minimax_m3_sparse_kv_outer_block_q", 4),
+                            "block_d": params.get("minimax_m3_sparse_kv_outer_block_d"),
+                        }
+                    elif params.get("minimax_m3_sparse_kv_outer_fused", False):
+                        kv_outer_func = minimax_m3_sparse_attention_prefill_kv_outer_fused_triton
+                        kv_outer_kwargs = {
+                            "block_q": params.get("minimax_m3_sparse_kv_outer_block_q", 1),
+                            "block_d": params.get("minimax_m3_sparse_kv_outer_block_d"),
+                        }
+                    o = kv_outer_func(
+                        q = q,
+                        k = k,
+                        v = v,
+                        cache = cache,
+                        cache_idx = self.layer_idx,
+                        cache_instance = params.get("layer_instance"),
+                        block_table = block_table,
+                        cache_seqlens = cache_seqlens,
+                        topk = topk,
+                        sparse_block_size = self.minimax_m3_sparse_block_size,
+                        causal = causal,
+                        sm_scale = self.sm_scale,
+                        profile = kv_outer_profile,
+                        **kv_outer_kwargs,
+                    )
+                elif sparse_mode == "hybrid_qtile":
+                    qtile_block_q = params.get("minimax_m3_sparse_qtile_block_q", 4)
+                    qtile_profile = params.get("minimax_m3_sparse_kv_outer_profile", False)  # reuse same param for Q-tile profiling
+                    if isinstance(qtile_profile, int) and not isinstance(qtile_profile, bool):
+                        qtile_profile = self.layer_idx == qtile_profile
+                    elif isinstance(qtile_profile, (list, tuple, set)):
+                        qtile_profile = self.layer_idx in qtile_profile
+                    o = minimax_m3_sparse_attention_prefill_qtile_triton(
+                        q = q,
+                        k = k,
+                        v = v,
+                        cache = cache,
+                        cache_idx = self.layer_idx,
+                        cache_instance = params.get("layer_instance"),
+                        block_table = block_table,
+                        cache_seqlens = cache_seqlens,
+                        topk = topk,
+                        sparse_block_size = self.minimax_m3_sparse_block_size,
+                        causal = causal,
+                        sm_scale = self.sm_scale,
+                        block_q = qtile_block_q,
+                        profile = qtile_profile,
+                    )
+                else:
+                    q_outer_profile = params.get("minimax_m3_sparse_kv_outer_profile", False)  # reuse same param for Q-outer profiling
+                    if isinstance(q_outer_profile, int) and not isinstance(q_outer_profile, bool):
+                        q_outer_profile = self.layer_idx == q_outer_profile
+                    elif isinstance(q_outer_profile, (list, tuple, set)):
+                        q_outer_profile = self.layer_idx in q_outer_profile
+                    o = minimax_m3_sparse_attention_prefill_triton(
+                        q = q,
+                        k = k,
+                        v = v,
+                        cache = cache,
+                        cache_idx = self.layer_idx,
+                        cache_instance = params.get("layer_instance"),
+                        block_table = block_table,
+                        cache_seqlens = cache_seqlens,
+                        topk = topk,
+                        sparse_block_size = self.minimax_m3_sparse_block_size,
+                        causal = causal,
+                        sm_scale = self.sm_scale,
+                        block_n = params.get("minimax_m3_sparse_prefill_block_n"),
+                        block_dv = params.get("minimax_m3_sparse_prefill_block_dv"),
+                        profile = q_outer_profile,
+                    )
+            else:
+                if profile_decode:
+                    o = self.profile_minimax_m3_decode_cuda(
+                        params,
+                        "sparse_decode_attn",
+                        seqlen,
+                        lambda: minimax_m3_sparse_attention_decode_triton(
+                            q = q,
+                            k = k,
+                            v = v,
+                            cache = cache,
+                            cache_idx = self.layer_idx,
+                            cache_instance = params.get("layer_instance"),
+                            block_table = block_table,
+                            cache_seqlens = cache_seqlens,
+                            topk = topk,
+                            sparse_block_size = self.minimax_m3_sparse_block_size,
+                            causal = causal,
+                            sm_scale = self.sm_scale,
+                            block_n = params.get("minimax_m3_sparse_decode_block_n"),
+                            block_dv = params.get("minimax_m3_sparse_decode_block_dv"),
+                            num_topk_chunks = params.get("minimax_m3_sparse_decode_topk_chunks"),
+                        ),
+                    )
+                else:
+                    o = minimax_m3_sparse_attention_decode_triton(
+                        q = q,
+                        k = k,
+                        v = v,
+                        cache = cache,
+                        cache_idx = self.layer_idx,
+                        cache_instance = params.get("layer_instance"),
+                        block_table = block_table,
+                        cache_seqlens = cache_seqlens,
+                        topk = topk,
+                        sparse_block_size = self.minimax_m3_sparse_block_size,
+                        causal = causal,
+                        sm_scale = self.sm_scale,
+                        block_n = params.get("minimax_m3_sparse_decode_block_n"),
+                        block_dv = params.get("minimax_m3_sparse_decode_block_dv"),
+                        num_topk_chunks = params.get("minimax_m3_sparse_decode_topk_chunks"),
+                    )
+
+            self.maybe_compare_minimax_m3_sparse_ref(
+                params,
+                q,
+                o,
+                cache,
+                self.layer_idx,
+                params.get("layer_instance"),
+                block_table,
+                cache_seqlens,
+                topk,
+                self.minimax_m3_sparse_block_size,
+                self.sm_scale,
+            )
+        elif self.should_run_minimax_m3_sparse_attention_ref(params):
+            topk = params["minimax_m3_topk"][self.layer_idx]
+            o = minimax_m3_sparse_attention_torch(
+                q = q,
+                k = k,
+                v = v,
+                cache = cache,
+                cache_idx = self.layer_idx,
+                cache_instance = params.get("layer_instance"),
+                block_table = block_table,
+                cache_seqlens = cache_seqlens,
+                topk = topk,
+                sparse_block_size = self.minimax_m3_sparse_block_size,
+                causal = causal,
+                sm_scale = self.sm_scale,
+            )
+        else:
+            if profile_decode:
+                o = self.profile_minimax_m3_decode_cuda(
+                    params,
+                    "dense_decode_attn",
+                    seqlen,
+                    lambda: attn_dispatch(
+                        q = q,
+                        k = k,
+                        v = v,
+                        cache = cache,
+                        cache_idx = self.layer_idx,
+                        cache_instance = params.get("layer_instance"),
+                        block_table = block_table,
+                        cache_seqlens = cache_seqlens,
+                        causal = causal,
+                        sm_scale = self.sm_scale,
+                        window_size = self.sliding_window,
+                        softcap = self.logit_softcapping,
+                        non_causal_spans = non_causal_spans,
+                    ),
+                )
+            else:
+                o = attn_dispatch(
+                    q = q,
+                    k = k,
+                    v = v,
+                    cache = cache,
+                    cache_idx = self.layer_idx,
+                    cache_instance = params.get("layer_instance"),
+                    block_table = block_table,
+                    cache_seqlens = cache_seqlens,
+                    causal = causal,
+                    sm_scale = self.sm_scale,
+                    window_size = self.sliding_window,
+                    softcap = self.logit_softcapping,
+                    non_causal_spans = non_causal_spans,
+                )
+
+        if self.headwise_gate: ext.mul_sigmoid_broadcast_(o, g)
+        o = o.view((bsz, seqlen, self.num_q_heads * self.head_dim))
+        if self.full_gate or self.interleaved_gate: ext.mul_sigmoid_(o, g)
+
+        if profile_decode:
+            o = self.profile_minimax_m3_decode_cuda(params, "project_o", seqlen, lambda: self.project_o(o, bsz, seqlen, params))
+        else:
+            o = self.project_o(o, bsz, seqlen, params)
+        return o
+
+
+    def fused_qkv_decode_flash_attn(
+        self,
+        x: torch.Tensor,
+        bsz: int,
+        seqlen: int,
+        params: dict,
+    ) -> torch.Tensor:
+        """
+        Fused QKV projection + flash attention for single-token decode.
+
+        Inlines project_qkv for seqlen==1 and immediately dispatches to attn_dispatch,
+        keeping the Q tensor on the same code path from projection to attention.
+        This eliminates the separate project_qkv call boundary and sets up the
+        structure for a future single-CUDA-kernel fusion (Option C).
+        """
+        # --- QKV projection (inline from project_qkv, seqlen==1 path) ---
+        if self.multi_qg is None or bsz * seqlen > 32:
+            q = self.q_proj.forward(x, params)
+            if self.interleaved_gate:
+                q, g = torch.chunk(q.view(bsz, seqlen, -1, self.head_dim * 2), 2, dim = -1)
+                g = g.reshape(bsz, seqlen, -1)
+            elif self.g_proj:
+                g = self.g_proj.forward(x, params)
+            else:
+                g = None
+        else:
+            x_flat = x.view(1, bsz * seqlen, self.hidden_size)
+            qgh = self.prealloc_qgh_1
+            qg = self.prealloc_qg_1
+            ext.exl3_mgemm(
+                x_flat,
+                self.multi_qg.ptrs_trellis, qg,
+                self.multi_qg.ptrs_suh, qgh,
+                self.multi_qg.ptrs_svh, None, None,
+                self.multi_qg.K, -1, self.multi_qg.mcg, self.multi_qg.mul1,
+                -1, -1, 0
+            )
+            q = qg[0].view(bsz, seqlen, self.num_q_heads * self.head_dim)
+            g = qg[1].view(bsz, seqlen, self.num_q_heads * self.head_dim)
+
+        if self.multi_kv is None or bsz * seqlen > 32:
+            k = self.k_proj.forward(x, params)
+            v = self.v_proj.forward(x, params) if not self.use_k_as_v else k
+        else:
+            x_flat = x.view(1, bsz * seqlen, self.hidden_size)
+            kvh = self.prealloc_kvh_1
+            kv = self.prealloc_kv_1
+            ext.exl3_mgemm(
+                x_flat,
+                self.multi_kv.ptrs_trellis, kv,
+                self.multi_kv.ptrs_suh, kvh,
+                self.multi_kv.ptrs_svh, None, None,
+                self.multi_kv.K, -1, self.multi_kv.mcg, self.multi_kv.mul1,
+                -1, -1, 0
+            )
+            k = kv[0].view(bsz, seqlen, self.num_kv_heads * self.head_dim)
+            v = kv[1].view(bsz, seqlen, self.num_kv_heads * self.head_dim)
+        q = q.view(bsz, seqlen, self.num_q_heads, self.head_dim)
+        k = k.view(bsz, seqlen, self.num_kv_heads, self.head_dim)
+        v = v.view(bsz, seqlen, self.num_kv_heads, self.head_dim)
+
+        # MiniMax-M3 indexer fused matmul (Proposal 8)
+        if self.has_minimax_m3_indexer() and self.should_run_minimax_m3_indexer(params, seqlen):
+            self._mm3_idx_q_raw = self.index_q_proj.forward(x, params)
+            self._mm3_idx_k_raw = self.index_k_proj.forward(x, params)
+        else:
+            self._mm3_idx_q_raw = None
+            self._mm3_idx_k_raw = None
+
+        if self.v_norm is not None:
+            v = self.v_norm.forward(v, params, out_dtype = torch.half)
+
+        # --- ve_gate ---
+        if self.ve_gate:
+            v_addend = params.pop(f"_nc_ve.{self.layer_idx}")
+            v.add_(v_addend)
+
+        # --- Q/K norms ---
+        if self.q_norm:
+            if self.tp_span_heads_norm:
+                q, k = self.apply_qk_norms_tp(q, k, params)
+            elif not self.rope or self.q_norm_tensor is None:
+                q = self.q_norm.forward(q, params, out_dtype = torch.half)
+                k = self.k_norm.forward(k, params, out_dtype = torch.half)
+
+        # --- RoPE ---
+        if self.rope:
+            position = params.get("position", 0)
+            positions = get_for_device(params, "positions", self.device, None)
+            position_ids = get_for_device(params, "position_ids", self.device, None)
+            inv_freq = get_for_device(params, "inv_freq", self.device, None)
+            q, k = self.rope.apply(
+                q, k,
+                position,
+                positions,
+                position_ids,
+                True,
+                self.q_norm_tensor if not self.tp_span_heads_norm else None,
+                self.k_norm_tensor if not self.tp_span_heads_norm else None,
+                self.norm_eps,
+                self.norm_constant_bias,
+                inv_freq,
+                self.post_rope_norm
+            )
+
+        # --- Split cache ---
+        cache = params.get("cache")
+        if self.has_split_cache:
+            cache = self.tp_cache_lookup[cache]
+
+        # --- Attention dispatch ---
+        causal = params.get("causal", True)
+        non_causal_spans = params.get("non_causal_spans")
+        block_table = get_for_device(params, "block_table", self.device)
+        cache_seqlens = get_for_device(params, "cache_seqlens", self.device)
 
         o = attn_dispatch(
             q = q,
@@ -891,23 +1936,30 @@ class Attention(Module):
             softcap = self.logit_softcapping,
             non_causal_spans = non_causal_spans,
             sinks = self.sinks,
-            dispatch_cache = self.dispatch_cache,
         )
 
+        # --- Gating ---
         if self.headwise_gate: ext.mul_sigmoid_broadcast_(o, g)
         o = o.reshape((bsz, seqlen, self.num_q_heads * self.head_dim))
         if self.full_gate or self.interleaved_gate: ext.mul_sigmoid_(o, g)
 
+        # --- Output projection ---
         o = self.project_o(o, bsz, seqlen, params)
         return o
 
 
     def make_tp_allocation(self, options: dict) -> list[TPAllocation]:
+        storage_per_device = 0
         storage = 0
         storage += self.q_proj.storage_size()
         storage += self.k_proj.storage_size()
         storage += self.v_proj.storage_size() if self.v_proj else 0
         storage += self.o_proj.storage_size()
+        if self.has_minimax_m3_indexer():
+            storage += self.index_q_proj.storage_size()
+            storage_per_device += self.index_k_proj.storage_size()
+            storage_per_device += sum(self.config.stc.get_tensor_sizes(self.index_q_norm.key))
+            storage_per_device += sum(self.config.stc.get_tensor_sizes(self.index_k_norm.key))
         for cl in self.cache_layers:
             storage += cl.storage_size()
         overhead_d = 0
@@ -922,6 +1974,8 @@ class Attention(Module):
             self.k_proj.recons_size(),
             self.v_proj.recons_size() if self.v_proj else 0,
             self.o_proj.recons_size(),
+            self.index_q_proj.recons_size() if self.has_minimax_m3_indexer() else 0,
+            self.index_k_proj.recons_size() if self.has_minimax_m3_indexer() else 0,
         )
         channel_width = 1
         channels_to_split = self.num_kv_heads
@@ -937,7 +1991,7 @@ class Attention(Module):
             key = self.key,
             channel_width = channel_width,
             channel_unit = "heads",
-            storage_per_device = 0,
+            storage_per_device = storage_per_device,
             storage_to_split = storage,
             overhead_per_device = overhead_d,
             overhead_to_split = overhead_s,
@@ -978,18 +2032,25 @@ class Attention(Module):
                 "tp_split_norm": self.tp_split_norm,
                 "use_k_as_v": self.use_k_as_v,
                 "interleaved_gate": self.interleaved_gate,
+                "minimax_m3_sparse_block_size": self.minimax_m3_sparse_block_size,
+                "minimax_m3_sparse_topk_blocks": self.minimax_m3_sparse_topk_blocks,
+                "minimax_m3_sparse_init_blocks": self.minimax_m3_sparse_init_blocks,
+                "minimax_m3_sparse_local_blocks": self.minimax_m3_sparse_local_blocks,
             },
             "num_kv_heads": self.num_kv_heads,
             **{name: _export(getattr(self, name, None)) for name in (
                 "q_norm",
                 "k_norm",
-                "v_norm",
                 "q_proj",
                 "k_proj",
                 "v_proj",
                 "kv_proj",
                 "o_proj",
                 "g_proj",
+                "index_q_proj",
+                "index_k_proj",
+                "index_q_norm",
+                "index_k_norm",
             )},
             # Learned attention sinks (gpt-oss): one logit per query head, sliced to the local heads on import
             "sinks": producer.send(self.sinks) if self.sinks is not None else None,
@@ -1044,6 +2105,19 @@ class Attention(Module):
             norm_k_split = (first, last) \
                 if num_kv_heads else None
 
+        index_q_split = None
+        has_indexer = bool(exported.get("index_q_proj"))
+        if has_indexer:
+            index_q_features = exported["index_q_proj"]["kwargs"]["out_features"]
+            index_dim = exported["index_k_proj"]["kwargs"]["out_features"]
+            if index_q_features % index_dim != 0:
+                raise ValueError("MiniMax-M3 index_q_proj features must divide by index_k_proj features")
+            total_index_heads = index_q_features // index_dim
+            if total_index_heads != exported["num_kv_heads"]:
+                raise ValueError("MiniMax-M3 index heads must match KV heads for TP splitting")
+            index_q_split = (True, first * index_dim, last * index_dim) \
+                if num_kv_heads else None
+
         def _import(name):
             nonlocal exported, plan
             return exported[name]["cls"].tp_import(local_context, exported[name], plan) \
@@ -1061,8 +2135,6 @@ class Attention(Module):
             num_kv_heads = num_kv_heads,
             q_norm = _import_split("q_norm", norm_q_split) if tp_split_norm else _import("q_norm"),
             k_norm = _import_split("k_norm", norm_k_split) if tp_split_norm else _import("k_norm"),
-            # V norm shares the K/V head geometry (gemma4: unweighted, so the split is a no-op there)
-            v_norm = _import_split("v_norm", norm_k_split) if tp_split_norm else _import("v_norm"),
             q_proj = _import_split("q_proj", q_split),
             k_proj = _import_split("k_proj", kv_split),
             v_proj = _import_split("v_proj", kv_split),
@@ -1070,6 +2142,17 @@ class Attention(Module):
             o_proj = _import_split("o_proj", o_split),
             g_proj = _import_split("g_proj", qh_split),
         )
+
+        if num_kv_heads and has_indexer:
+            module.index_q_proj = _import_split("index_q_proj", index_q_split)
+            module.index_q_proj.out_features_unpadded = module.index_q_proj.out_features
+            module.index_k_proj = _import("index_k_proj")
+            module.index_q_norm = _import("index_q_norm")
+            module.index_k_norm = _import("index_k_norm")
+            module.register_submodule(module.index_q_proj)
+            module.register_submodule(module.index_k_proj)
+            module.register_submodule(module.index_q_norm)
+            module.register_submodule(module.index_k_norm)
 
         # Attention sinks are one logit per query head; each rank keeps its local head range
         if exported.get("sinks") is not None and num_kv_heads:

@@ -1,0 +1,50 @@
+# GLM-5.2 EXL3 3.0bpw 8-GPU prefill-balanced placement (2026-07-09).
+#
+# Derived from GLM/glm5_2_placement_8gpu_3bpw.yaml using the 16k per-stage
+# prefill profile GLM/logs/glm_3bpw_8gpu_prefill_profile_16k_20260709.log:
+#   per-layer per-chunk prefill cost: Pro ~32-34 ms, 5090 ~39/7=5.6 ms/L,
+#   4090 ~17.6 ms/L, 3090 ~151-231 ms/L. Old max stage = cuda:5 (5 layers,
+#   ~1156 ms/chunk) bounded the prefill pipeline; Pro stages are ~808 ms.
+# Earlier candidate splits tried moving layers onto the 5090 (7->8) and 4090
+# (5->6), but both were capacity-rejected. The final v4 split instead moves
+# one layer from the slow 3090 stages onto Pro-a and gives the cheapest 3090
+# stage the epilog tail layer, lowering the worst 3090 pipeline stage without
+# exceeding scratch headroom. Decode is per-layer flat across cards (~0.45-0.5
+# ms/L), so decode should be neutral or slightly positive.
+#
+# Final capacity shape (weights only, MoE layer = 3.49 GiB):
+#   cuda:0 Pro 96 GB: 25 layers (was 24)
+#   cuda:1 Pro 96 GB: 24 layers
+#   cuda:2 5090 32 GB: 7 layers (8 load-OOMed)
+#   cuda:3 4090 24 GB: 5 layers (6 loaded but prefill scratch-OOMed)
+#   cuda:4-6 3090 24 GB: 4 layers each
+#   cuda:7 3090 24 GB: 5 layers + epilog (~0.9 GiB)
+#
+# Current completed-rig launch:
+#   CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0,6,7,2,1,3,4,5
+#     cuda:0 = phys0  RTX PRO 6000 Blackwell, 96 GB
+#     cuda:1 = phys6  RTX PRO 6000 Blackwell, 96 GB
+#     cuda:2 = phys7  RTX 5090, 32 GB
+#     cuda:3 = phys2  RTX 4090, 24 GB
+#     cuda:4 = phys1  RTX 3090, 24 GB
+#     cuda:5 = phys3  RTX 3090, 24 GB
+#     cuda:6 = phys4  RTX 3090, 24 GB
+#     cuda:7 = phys5  RTX 3090, 24 GB
+# Capacity limits found while tuning (16k cache, production sparse env):
+#   v1/v2: 5090 cannot hold 8 MoE layers (load OOM at its 8th block, reserve
+#          2.0 and 1.0) -> 5090 capped at 7.
+#   v3:    4090 cannot RUN 6 layers (loads, then prefill OOM in
+#          reconstruct_hgemm scratch) -> 4090 capped at 5.
+# v4: Pro-a (12 GB slack at 24 layers) takes a 25th layer; the cheapest 3090
+# stage (cuda:7, ~151 ms/layer/chunk vs 177-231 on the others) takes a 5th
+# layer + epilog. Tail stages ~708/924/789/757 ms/chunk; predicted max stage
+# ~924 ms vs 1156 ms for the original 24/24/7/5/5/5/4/4 split.
+segments:
+  - {kind: ls, name: rtx6000_a, devices: [0], layers: [0, 25]}
+  - {kind: ls, name: rtx6000_b, devices: [1], layers: [25, 49]}
+  - {kind: ls, name: rtx5090,   devices: [2], layers: [49, 56]}
+  - {kind: ls, name: rtx4090,   devices: [3], layers: [56, 61]}
+  - {kind: ls, name: rtx3090_a, devices: [4], layers: [61, 65]}
+  - {kind: ls, name: rtx3090_b, devices: [5], layers: [65, 69]}
+  - {kind: ls, name: rtx3090_c, devices: [6], layers: [69, 73]}
+  - {kind: ls, name: rtx3090_d, devices: [7], layers: [73, 78], include_epilog: true}

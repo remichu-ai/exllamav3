@@ -1,0 +1,18 @@
+# MiniMax-M3 mini4 sandwich model: one TP2 front pair + single-device layer-split tail.
+# Validated 2026-06-23: produces greedy tokens byte-identical to the proven hybrid_pp_tp path
+# in both dense and hybrid sparse modes at 2k on the mini4 sandwich EXL3 model.
+segments:
+  - kind: tp
+    name: front
+    devices: [0, 1]
+    layers: [0, 2]
+    output_device: 0
+    options:
+      moe_tensor_split: true
+      tp_backend: native
+      tp_dev_limits: {attn: 4, moe: 6, mlp: 4, linear: 4}
+  - kind: ls
+    name: tail
+    devices: [2]
+    layers: [2, 4]
+    include_epilog: true

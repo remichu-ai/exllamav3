@@ -6,6 +6,7 @@
 #include "../util.h"
 #include "../hgemm.cuh"
 #include "../quant/exl3_gemm.cuh"
+#include "../quant/exl3_gemv.cuh"
 #include "../quant/hadamard.cuh"
 #include "../quant/reconstruct.cuh"
 #include "../quant/exl3_devctx.cuh"
@@ -86,51 +87,100 @@ void BC_BlockSparseMLP::run_bsz1_gr
     else
         yi = y.unsqueeze(0);
 
-    if (gated)
+    if (use_gemv_bsz1)
     {
+        // F2 Track B Phase 3: pointer-list M=1 GEMV for routed experts.
+        // gate/up: A is [1,1,H] (yi), C is [num_experts,1,I].
+        // down:    A is [num_experts,1,I] (interm_a), C is [num_experts,1,H].
+        if (gated)
+        {
+            exl3_gemv_mgemm_gr
+            (
+                yi,
+                gate_ptrs_trellis,
+                interm_g,
+                gate_ptrs_suh,
+                yh,
+                gate_ptrs_svh,
+                selected_experts,
+                {},
+                gate_K,
+                gate_mcg,
+                gate_mul1,
+                min_expert,
+                max_expert,
+                graph
+            );
+        }
+
+        exl3_gemv_mgemm_gr
+        (
+            yi,
+            up_ptrs_trellis,
+            interm_u,
+            up_ptrs_suh,
+            yh,
+            up_ptrs_svh,
+            selected_experts,
+            {},
+            up_K,
+            up_mcg,
+            up_mul1,
+            min_expert,
+            max_expert,
+            graph
+        );
+    }
+    else
+    {
+        if (gated)
+        {
+            exl3_mgemm_gr
+            (
+                yi,
+                gate_ptrs_trellis,
+                interm_g,
+                gate_ptrs_suh,
+                yh,
+                gate_ptrs_svh,
+                selected_experts,
+                {},
+                gate_K,
+                -1,
+                gate_mcg,
+                gate_mul1,
+                min_expert,
+                max_expert,
+                0,
+                graph
+            );
+            if (gate_bias_ptrs)
+                moe_bias_add_gr(interm_g, gate_bias_ptrs.value(), selected_experts, min_expert, max_expert, graph);
+        }
+
         exl3_mgemm_gr
         (
             yi,
-            gate_ptrs_trellis,
-            interm_g,
-            gate_ptrs_suh,
+            up_ptrs_trellis,
+            interm_u,
+            up_ptrs_suh,
             yh,
-            gate_ptrs_svh,
+            up_ptrs_svh,
             selected_experts,
             {},
-            gate_K,
+            up_K,
             -1,
-            gate_mcg,
-            gate_mul1,
+            up_mcg,
+            up_mul1,
             min_expert,
             max_expert,
             0,
             graph
         );
-        if (gate_bias_ptrs)
-            moe_bias_add_gr(interm_g, gate_bias_ptrs.value(), selected_experts, min_expert, max_expert, graph);
     }
 
-    exl3_mgemm_gr
-    (
-        yi,
-        up_ptrs_trellis,
-        interm_u,
-        up_ptrs_suh,
-        yh,
-        up_ptrs_svh,
-        selected_experts,
-        {},
-        up_K,
-        -1,
-        up_mcg,
-        up_mul1,
-        min_expert,
-        max_expert,
-        0,
-        graph
-    );
-
+    if (use_gemv_bsz1 && gated && gate_bias_ptrs)
+        moe_bias_add_gr(interm_g, gate_bias_ptrs.value(), selected_experts, min_expert, max_expert, graph);
     if (up_bias_ptrs)
         moe_bias_add_gr(interm_u, up_bias_ptrs.value(), selected_experts, min_expert, max_expert, graph);
 
@@ -146,29 +196,62 @@ void BC_BlockSparseMLP::run_bsz1_gr
     else if (act_relu2)
         relu2_mul_gr(interm_g, interm_u, interm_a, act_limit, graph);
 
-    // A_had must not alias A: the kernel stages the rotated input in A_had, and the autotuner
-    // relaunches the (otherwise idempotent) kernel on the first call. interm_g is free here
-    exl3_mgemm_gr
-    (
-        interm_a,
-        down_ptrs_trellis,
-        out_d,
-        down_ptrs_suh,
-        interm_g,
-        down_ptrs_svh,
-        selected_experts,
-        routing_weights,
-        down_K,
-        -1,
-        down_mcg,
-        down_mul1,
-        min_expert,
-        max_expert,
-        0,
-        graph
-    );
+    // Preserve the established unbiased/aligned EXL3 path exactly. GPT-OSS
+    // needs a distinct scratch tensor for biased, padded, or OAI-activation
+    // experts, while legacy GLM uses the activation buffer in place. Keeping
+    // the legacy alias also preserves its captured-graph arithmetic contract.
+    at::Tensor down_scratch =
+        (gate_bias_ptrs || up_bias_ptrs || down_bias_ptrs || y_pad || out_trim || act_silu_oai || !gated)
+        ? interm_g : interm_a;
+
+    if (use_gemv_bsz1)
+    {
+        exl3_gemv_mgemm_gr
+        (
+            interm_a,
+            down_ptrs_trellis,
+            out_d,
+            down_ptrs_suh,
+            down_scratch,
+            down_ptrs_svh,
+            selected_experts,
+            routing_weights,
+            down_K,
+            down_mcg,
+            down_mul1,
+            min_expert,
+            max_expert,
+            graph
+        );
+    }
+    else
+    {
+        exl3_mgemm_gr
+        (
+            interm_a,
+            down_ptrs_trellis,
+            out_d,
+            down_ptrs_suh,
+            down_scratch,
+            down_ptrs_svh,
+            selected_experts,
+            routing_weights,
+            down_K,
+            -1,
+            down_mcg,
+            down_mul1,
+            min_expert,
+            max_expert,
+            0,
+            graph
+        );
+    }
+
     if (down_bias_ptrs)
-        moe_bias_add_weighted_gr(out_d, down_bias_ptrs.value(), selected_experts, routing_weights, min_expert, max_expert, graph);
+        moe_bias_add_weighted_gr(
+            out_d, down_bias_ptrs.value(), selected_experts, routing_weights,
+            min_expert, max_expert, graph
+        );
     if (out_trim)
     {
         // Exact-width copy out of the padded down result (row 0 holds the weighted reduction)
@@ -189,6 +272,17 @@ void BC_BlockSparseMLP::run_bsz1_gr
             add_gr(out_d, out_d_sh.value(), out_d, graph);
         }
     }
+}
+
+void BC_BlockSparseMLP::run_bsz1_capture
+(
+    const at::Tensor& y,
+    at::Tensor& selected_experts,
+    at::Tensor& routing_weights
+)
+{
+    c10::cuda::CUDAGuard device_guard(y.device());
+    run_bsz1_gr(y, selected_experts, routing_weights, nullptr);
 }
 
 void BC_BlockSparseMLP::run_bsz1
@@ -215,69 +309,141 @@ void BC_BlockSparseMLP::run_bsz1
             graph_bsz1.capture_end();
         }
 
-        // Padded hidden dim: y feeds the staging copy at the head of the graph and the mgemms
-        // read the (static) padded buffer
+        // Padded hidden dim: y feeds the staging copy at the head of the graph and the expert
+        // kernels read the static padded buffer.
         void* yptr = y_pad ? y_pad.value().data_ptr() : (void*) y.data_ptr();
-        auto args = std::vector<PPTR>();
+        std::vector<PPTR> args;
         if (y_pad)
             args.push_back(PPTR(GP_copy2d_src, (void*) y.data_ptr()));
-
-        if (gated)
+        auto patch_selected_bias = [&]()
         {
-            args.push_back(PPTR(GP_mgemm_A,            yptr));
-            args.push_back(PPTR(GP_mgemm_indices,      (void*) selected_experts.data_ptr()));
-            args.push_back(PPTR(GP_end,                nullptr));
+            args.push_back(PPTR(GP_moe_bias_add_sel, (void*) selected_experts.data_ptr()));
+            args.push_back(PPTR(GP_end, nullptr));
+        };
 
-            if (gate_bias_ptrs)
+        auto patch_weighted_bias = [&]()
+        {
+            args.push_back(PPTR(GP_moe_bias_add_weighted_sel, (void*) selected_experts.data_ptr()));
+            args.push_back(PPTR(GP_moe_bias_add_weighted_weights, (void*) routing_weights.data_ptr()));
+            args.push_back(PPTR(GP_end, nullptr));
+        };
+
+        if (use_gemv_bsz1)
+        {
+            // F2 Track B Phase 3 GEMV path. Each exl3_gemv_mgemm_gr records:
+            //   gate/up (3 groups): input-Had, GEMV, output-Had
+            //   down    (4 groups): input-Had, GEMV, output-Had, weighted-reduce
+            // Only y (layer input) changes per-token; all other buffers are
+            // persistent. Patch y into the gate+up input-Hadamard groups (both
+            // read the same y); skip everything else with GP_end.
+            if (gated)
             {
-                args.push_back(PPTR(GP_moe_bias_add_sel,   (void*) selected_experts.data_ptr()));
-                args.push_back(PPTR(GP_end,                nullptr));
+                args.insert(args.end(), {
+                    // gate GEMV (3 groups)
+                    PPTR(GP_mgemm_A,            yptr),
+                    PPTR(GP_end,                nullptr),
+                    PPTR(GP_end,                nullptr),
+                });
+                if (gate_bias_ptrs) patch_selected_bias();
             }
+            args.insert(args.end(), {
+                // up GEMV (3 groups)
+                PPTR(GP_mgemm_A,            yptr),
+                PPTR(GP_end,                nullptr),
+                PPTR(GP_end,                nullptr),
+            });
+            if (up_bias_ptrs) patch_selected_bias();
+            args.insert(args.end(), {
+                // activation (silu/gelu — persistent g/u/a buffers)
+                PPTR(GP_end,                nullptr),
+                // down GEMV (4 groups — interm_a/out_d persistent)
+                PPTR(GP_end,                nullptr),
+                PPTR(GP_end,                nullptr),
+                PPTR(GP_end,                nullptr),
+                PPTR(GP_end,                nullptr),
+            });
+            if (down_bias_ptrs) patch_weighted_bias();
+        }
+        else
+        {
+            if (gated)
+            {
+                args.insert(args.end(), {
+                    PPTR(GP_mgemm_A,            yptr),
+                    PPTR(GP_mgemm_indices,      (void*) selected_experts.data_ptr()),
+                    PPTR(GP_end,                nullptr),
+                });
+                if (gate_bias_ptrs) patch_selected_bias();
+            }
+            args.insert(args.end(), {
+                PPTR(GP_mgemm_A,            yptr),
+                PPTR(GP_mgemm_indices,      (void*) selected_experts.data_ptr()),
+                PPTR(GP_end,                nullptr),
+            });
+            if (up_bias_ptrs) patch_selected_bias();
         }
 
-        args.push_back(PPTR(GP_mgemm_A,            yptr));
-        args.push_back(PPTR(GP_mgemm_indices,      (void*) selected_experts.data_ptr()));
-        args.push_back(PPTR(GP_end,                nullptr));
-
-        if (up_bias_ptrs)
+        auto append_shared_expert_args = [&] ()
         {
-            args.push_back(PPTR(GP_moe_bias_add_sel,   (void*) selected_experts.data_ptr()));
-            args.push_back(PPTR(GP_end,                nullptr));
-        }
-
-        auto patch_bias = [&]()
-        {
-            args.push_back(PPTR(GP_moe_bias_add_weighted_sel,       (void*) selected_experts.data_ptr()));
-            args.push_back(PPTR(GP_moe_bias_add_weighted_weights,   (void*) routing_weights.data_ptr()));
-            args.push_back(PPTR(GP_end,                             nullptr));
+            if (shared_experts->use_gemv_bsz1)
+            {
+                // Shared experts run BC_GatedMLP with GEMV: patch gate/up input
+                // Hadamards, skip persistent gemv/output-had groups, then skip
+                // activation + down groups (out_d_sh is persistent).
+                args.push_back(PPTR(GP_gemm_A,                  (void*) y.data_ptr()));
+                args.push_back(PPTR(GP_end,                    nullptr));
+                args.push_back(PPTR(GP_end,                    nullptr));
+                args.push_back(PPTR(GP_end,                    nullptr));
+                args.push_back(PPTR(GP_gemm_A,                  (void*) y.data_ptr()));
+                args.push_back(PPTR(GP_end,                    nullptr));
+                args.push_back(PPTR(GP_end,                    nullptr));
+                args.push_back(PPTR(GP_end,                    nullptr));
+                args.push_back(PPTR(GP_end,                    nullptr));
+                args.push_back(PPTR(GP_end,                    nullptr));
+                args.push_back(PPTR(GP_end,                    nullptr));
+                args.push_back(PPTR(GP_end,                    nullptr));
+            }
+            else
+            {
+                args.push_back(PPTR(GP_mgemm_A,                (void*) y.data_ptr()));
+            }
         };
 
         if (shared_experts && shared_gate)
         {
-            args.push_back(PPTR(GP_mgemm_indices,               (void*) selected_experts.data_ptr()));
-            args.push_back(PPTR(GP_mgemm_weights,               (void*) routing_weights.data_ptr()));
-            args.push_back(PPTR(GP_end,                         nullptr));
-            if (down_bias_ptrs) patch_bias();
-            args.push_back(PPTR(GP_mgemm_A,                     (void*) y.data_ptr()));
+            if (!use_gemv_bsz1)
+            {
+                args.push_back(PPTR(GP_mgemm_indices,           (void*) selected_experts.data_ptr()));
+                args.push_back(PPTR(GP_mgemm_weights,           (void*) routing_weights.data_ptr()));
+                args.push_back(PPTR(GP_end,                     nullptr));
+                if (down_bias_ptrs) patch_weighted_bias();
+            }
+            append_shared_expert_args();
             args.push_back(PPTR(GP_add_sigmoid_gate_proj_y,     (void*) y.data_ptr()));
             args.push_back(PPTR(GP_add_sigmoid_gate_proj_z,     (void*) out_d.data_ptr()));
         }
         else if (shared_experts)
         {
-            args.push_back(PPTR(GP_mgemm_indices,               (void*) selected_experts.data_ptr()));
-            args.push_back(PPTR(GP_mgemm_weights,               (void*) routing_weights.data_ptr()));
-            args.push_back(PPTR(GP_end,                         nullptr));
-            if (down_bias_ptrs) patch_bias();
-            args.push_back(PPTR(GP_mgemm_A,                     (void*) y.data_ptr()));
+            if (!use_gemv_bsz1)
+            {
+                args.push_back(PPTR(GP_mgemm_indices,           (void*) selected_experts.data_ptr()));
+                args.push_back(PPTR(GP_mgemm_weights,           (void*) routing_weights.data_ptr()));
+                args.push_back(PPTR(GP_end,                     nullptr));
+                if (down_bias_ptrs) patch_weighted_bias();
+            }
+            append_shared_expert_args();
             args.push_back(PPTR(GP_add_x,                       (void*) out_d.data_ptr()));
             args.push_back(PPTR(GP_add_z,                       (void*) out_d.data_ptr()));
         }
         else
         {
-            args.push_back(PPTR(GP_mgemm_C,                     (void*) out_d.data_ptr()));
-            args.push_back(PPTR(GP_mgemm_indices,               (void*) selected_experts.data_ptr()));
-            args.push_back(PPTR(GP_mgemm_weights,               (void*) routing_weights.data_ptr()));
-            if (down_bias_ptrs) patch_bias();
+            if (!use_gemv_bsz1)
+            {
+                args.push_back(PPTR(GP_mgemm_C,                 (void*) out_d.data_ptr()));
+                args.push_back(PPTR(GP_mgemm_indices,           (void*) selected_experts.data_ptr()));
+                args.push_back(PPTR(GP_mgemm_weights,           (void*) routing_weights.data_ptr()));
+                if (down_bias_ptrs) patch_weighted_bias();
+            }
         }
 
         graph_bsz1.launch(args, stream);
@@ -420,6 +586,11 @@ BC_BlockSparseMLP::BC_BlockSparseMLP
     TORCH_CHECK(max_expert <= MAX_EXPERTS, "BC_BlockSparseMLP: Too many experts");
 
     use_mgemm = gate_K == up_K;
+
+    {
+        const char* e = std::getenv("EXL3_GEMV_BSZ1");
+        use_gemv_bsz1 = e && e[0] != '0';
+    }
 }
 
 void BC_BlockSparseMLP::run_single_expert_gr

@@ -61,7 +61,6 @@ void BC_GatedDeltaNet::run_bsz1_b
     norm->run(core_attn_out, core_attn_out_f, z);
     o_proj->run(core_attn_out_f, y);
 }
-
 void BC_GatedDeltaNetSplit::run_bsz1_gr
 (
     const at::Tensor& x,

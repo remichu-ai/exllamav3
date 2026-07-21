@@ -1,0 +1,7 @@
+# Force 4-way MLA attention TP to 16/16/16/16 heads so b12x/generic head shards stay aligned.
+# Device IDs are global logical CUDA ordinals inside the segmented topology.
+attn:
+  - {device: 4, first: 0, last: 16}
+  - {device: 5, first: 16, last: 32}
+  - {device: 6, first: 32, last: 48}
+  - {device: 7, first: 48, last: 64}

@@ -1,0 +1,29 @@
+sources:
+  - id: hq8
+    model_dir: /mnt/nvme2n1/gallama2/models/GLM-5.2-exl3-4.0bpw-idx6.0-mul1-hq8
+  - id: base
+    model_dir: /mnt/ubuntu-extra/gallama3/models/GLM-5.2-exl3-2.25bpw-idx6.0
+
+overrides:
+  # Keep the 2.25bpw model as the base. Pull only the groups deliberately
+  # quantized at 8bpw in the HQ source; routed experts and the DSA indexer stay
+  # on the smaller base quant.
+  - {key: "model.layers.*.self_attn.q_a_proj.*", source: hq8}
+  - {key: "model.layers.*.self_attn.q_b_proj.*", source: hq8}
+  - {key: "model.layers.*.self_attn.kv_a_proj_with_mqa.*", source: hq8}
+  - {key: "model.layers.*.self_attn.kv_b_proj.*", source: hq8}
+  - {key: "model.layers.*.self_attn.o_proj.*", source: hq8}
+  - {key: "model.layers.*.mlp.shared_experts.*", source: hq8}
+  - {key: "model.layers.0.mlp.gate_proj.*", source: hq8}
+  - {key: "model.layers.0.mlp.up_proj.*", source: hq8}
+  - {key: "model.layers.0.mlp.down_proj.*", source: hq8}
+  - {key: "model.layers.1.mlp.gate_proj.*", source: hq8}
+  - {key: "model.layers.1.mlp.up_proj.*", source: hq8}
+  - {key: "model.layers.1.mlp.down_proj.*", source: hq8}
+  - {key: "model.layers.2.mlp.gate_proj.*", source: hq8}
+  - {key: "model.layers.2.mlp.up_proj.*", source: hq8}
+  - {key: "model.layers.2.mlp.down_proj.*", source: hq8}
+  # Layer 78 is the MTP draft block, not a target-model layer. Preserve it
+  # byte-for-byte from the base quant; the HQ group override was designed for
+  # the 78 production target blocks only.
+  - {key: "model.layers.78.*", source: base}

@@ -42,7 +42,6 @@ void cuda_recurrent_gated_delta_rule
     const c10::optional<at::Tensor>& slots,
     bool history
 );
-
 void cuda_recurrent_gated_delta_rule_gr
 (
     const at::Tensor& mixed_qkv,

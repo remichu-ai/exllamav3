@@ -1,0 +1,28 @@
+# GLM-5.2 EXL3 2.25bpw reference placement — 5-GPU mixed rig.
+#
+# Pinned exact layer->GPU map (derived from autosplit reserve 16,16,5,2,2 on
+# 2026-06-26). Use this for any REFERENCE benchmark so the layer->device boundary
+# does not silently move with reserve / free-VRAM jitter / which GPUs are visible.
+#
+# Current hardware launch with: CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0,5,6,2,1
+#   cuda:0 = phys0  RTX PRO 6000 Blackwell (SM120, 96 GB)
+#   cuda:1 = phys5  RTX PRO 6000 Blackwell (SM120, 96 GB)
+#   cuda:2 = phys6  RTX 5090               (SM120, 32 GB)
+#   cuda:3 = phys2  RTX 4090               (SM89,  24 GB)  <- tail + epilog (non-SM120)
+#   cuda:4 = phys1  RTX 3090               (SM86,  24 GB)  <- reserved as first-forward spillover; carries ~2 boundary MoE layers at RUNTIME (map becomes 27/32/9/8/2), NOT idle
+#
+# Model: /mnt/ubuntu-extra/gallama3/models/GLM-5.2-exl3-2.25bpw-idx6.0
+#        78 inner transformer layers (0..77). `layers` are inner-layer [start,end).
+#
+# All DSA indexer "full" layers (0,1,2,6,10,...,74) land on cuda:0/1/2 (SM120),
+# so the b12x sparse-MLA + fused glm_idx_score kernels run there; the 4090 tail
+# (layers 70..77, incl. indexer layer 74) runs the dense BF16 latent SDPA
+# fallback (b12x is SM120-gated) -- correct everywhere.
+#
+# Weights ~199 GB; this packing leaves the SM120 GPUs with ~15-17 GB headroom
+# (vs ~3 GB on the 3-GPU knife-edge), enough for 32k prefill+decode.
+segments:
+  - {kind: ls, name: rtx6000_a, devices: [0], layers: [0, 27]}     # 27 layers (+ embed prolog)
+  - {kind: ls, name: rtx6000_b, devices: [1], layers: [27, 60]}    # 33 layers
+  - {kind: ls, name: rtx5090,   devices: [2], layers: [60, 70]}    # 10 layers
+  - {kind: ls, name: rtx4090,   devices: [3], layers: [70, 78], include_epilog: true}  # 8 layers + norm + lm_head

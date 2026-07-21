@@ -1,0 +1,19 @@
+# GLM-5.2 pure TP8 experiment: force attention head shards to be b12x-compatible.
+#
+# Used with:
+#   CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0,6,7,2,1,3,4,5
+#   --tensor_p --tp_backend nccl --tp_max_parallelism_attn 4
+#
+# Selector `attn` matches MLA TP allocations by limit_key. GLM-5.2 has 64
+# local attention heads in this ExLlama MLA split unit. Give the four fastest
+# logical GPUs 16 heads each and leave the 3090 sidecars with zero attention
+# heads. Routed MoE/MLP remain auto and uneven across all 8 GPUs.
+attn:
+  - {device: 0, first: 0, last: 16}
+  - {device: 1, first: 16, last: 32}
+  - {device: 2, first: 32, last: 48}
+  - {device: 3, first: 48, last: 64}
+  - {device: 4, first: 64, last: 64}
+  - {device: 5, first: 64, last: 64}
+  - {device: 6, first: 64, last: 64}
+  - {device: 7, first: 64, last: 64}

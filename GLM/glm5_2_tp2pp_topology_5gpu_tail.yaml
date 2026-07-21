@@ -1,0 +1,24 @@
+# GLM-5.2 EXL3 2.25bpw TP + pipeline prefill-capacity ablation.
+#
+# Purpose: test whether larger prefill chunks can amortize TP collectives when
+# the 4-GPU TP+PP topology cannot load 8k due to the 4090 tail. This topology
+# adds one 3090 as tail capacity while keeping the two RTX PRO 6000s as the TP
+# group. It is an experiment topology, not a reference placement.
+#
+# Launch with 5 GPUs visible (PCI order):
+#   CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0,5,6,2,1
+#     cuda:0 = RTX PRO 6000 Blackwell  (TP rank 0)
+#     cuda:1 = RTX PRO 6000 Blackwell  (TP rank 1)
+#     cuda:2 = RTX 5090                (pipeline)
+#     cuda:3 = RTX 4090                (pipeline tail)
+#     cuda:4 = RTX 3090                (pipeline tail + epilog)
+#
+# Uses moe_tensor_split=true intentionally for the first prefill chunk-size
+# probe. The default MoE expert-parallel path was worse for decode and had large
+# broadcast overhead; tensor-split may amortize better at prefill M=max_chunk.
+segments:
+  - {kind: tp, name: pros_tp, devices: [0, 1], layers: [0, 60], output_device: 0,
+     options: {tp_backend: nccl, moe_tensor_split: true}}
+  - {kind: ls, name: rtx5090, devices: [2], layers: [60, 70]}
+  - {kind: ls, name: rtx4090, devices: [3], layers: [70, 74]}
+  - {kind: ls, name: rtx3090, devices: [4], layers: [74, 78], include_epilog: true}

@@ -5,6 +5,7 @@
 #include "../util.h"
 #include "../util.cuh"
 #include "hadamard_inner.cuh"
+#include "hadamard.cuh"
 
 template <bool pre_scale, bool post_scale>
 __global__ __launch_bounds__(32)
@@ -91,7 +92,10 @@ void had_r_128
     const at::Tensor& output,
     const c10::optional<at::Tensor>& pre_scale,
     const c10::optional<at::Tensor>& post_scale,
-    const float scale
+    const float scale,
+    Graph* graph,
+    int input_param_id,
+    int output_param_id
 )
 {
     const at::cuda::OptionalCUDAGuard device_guard(input.device());
@@ -109,10 +113,21 @@ void had_r_128
     dim3 blockDim(32);
     dim3 gridDim(rows, blocks);
 
+    auto record_graph_params = [&](void* kernel_ptr)
+    {
+        if (!graph) return;
+        if (input_param_id != GP_end)
+            graph->record_param(kernel_ptr, input_param_id, 0);
+        if (output_param_id != GP_end)
+            graph->record_param(kernel_ptr, output_param_id, 1);
+        graph->record_param(kernel_ptr, GP_end, 0);
+    };
+
     if (input.dtype() == at::kHalf)
     {
         TORCH_CHECK_DTYPE(output, kHalf);
         if (pre_scale.has_value())
+        {
             had_hf_r_128_kernel<true, false><<<gridDim, blockDim, 0, stream>>>
             (
                 (const half*) input.data_ptr(),
@@ -120,7 +135,10 @@ void had_r_128
                 (const half*) OPTPTR(pre_scale),
                 r_scale
             );
+            record_graph_params((void*) &had_hf_r_128_kernel<true, false>);
+        }
         else if (post_scale.has_value())
+        {
             had_hf_r_128_kernel<false, true><<<gridDim, blockDim, 0, stream>>>
             (
                 (const half*) input.data_ptr(),
@@ -128,7 +146,10 @@ void had_r_128
                 (const half*) OPTPTR(post_scale),
                 r_scale
             );
+            record_graph_params((void*) &had_hf_r_128_kernel<false, true>);
+        }
         else
+        {
             had_hf_r_128_kernel<false, false><<<gridDim, blockDim, 0, stream>>>
             (
                 (const half*) input.data_ptr(),
@@ -136,6 +157,8 @@ void had_r_128
                 (const half*) nullptr,
                 r_scale
             );
+            record_graph_params((void*) &had_hf_r_128_kernel<false, false>);
+        }
         cuda_check(cudaPeekAtLastError());
     }
 
@@ -143,6 +166,7 @@ void had_r_128
     {
         TORCH_CHECK_DTYPE(output, kFloat);
         if (pre_scale.has_value())
+        {
             had_ff_r_128_kernel<true, false><<<gridDim, blockDim, 0, stream>>>
             (
                 (const float*) input.data_ptr(),
@@ -150,7 +174,10 @@ void had_r_128
                 (const half*) OPTPTR(pre_scale),
                 r_scale
             );
+            record_graph_params((void*) &had_ff_r_128_kernel<true, false>);
+        }
         else if (post_scale.has_value())
+        {
             had_ff_r_128_kernel<false, true><<<gridDim, blockDim, 0, stream>>>
             (
                 (const float*) input.data_ptr(),
@@ -158,7 +185,10 @@ void had_r_128
                 (const half*) OPTPTR(post_scale),
                 r_scale
             );
+            record_graph_params((void*) &had_ff_r_128_kernel<false, true>);
+        }
         else
+        {
             had_ff_r_128_kernel<false, false><<<gridDim, blockDim, 0, stream>>>
             (
                 (const float*) input.data_ptr(),
@@ -166,6 +196,8 @@ void had_r_128
                 (const half*) nullptr,
                 r_scale
             );
+            record_graph_params((void*) &had_ff_r_128_kernel<false, false>);
+        }
         cuda_check(cudaPeekAtLastError());
     }
 

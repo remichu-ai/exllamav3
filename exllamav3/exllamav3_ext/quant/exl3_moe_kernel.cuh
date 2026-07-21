@@ -20,10 +20,8 @@ void exl3_moe_kernel(EXL3_MOE_KERNEL_ARGS)
 {
     const int group_idx = blockIdx.z;
     const int block_idx = blockIdx.x;
-    const int group_size = gridDim.x;  // SMs per expert, set at launch
-    const int num_groups = gridDim.z;
     const int block_threads = EXL3_GEMM_BASE_THREADS * MOE_TILESIZE_K / 16;  // blockDim.x
-    const int group_threads = group_size * block_threads;
+    const int group_threads = MOE_SMS_PER_EXPERT * block_threads;
     const int warp_id = threadIdx.x / 32;
     const int warps_per_group = group_threads / 32;
     const int warps_per_block = block_threads / 32;
@@ -38,16 +36,8 @@ void exl3_moe_kernel(EXL3_MOE_KERNEL_ARGS)
     // Barriers for group sync
     int* barrier_counters_sense = locks + BARRIER_LOCKS_OFFSET;
 
-    // Expert scheduler state, self-resetting: [0] next ticket, [1] retired groups, [2 + g] ticket for group g
-    int* sched = locks + MOE_SCHED_OFFSET;
-
     // Individual GEMM barriers per group
     locks += group_idx * MAX(hidden_dim, intermediate_dim) / 128;
-
-    // Dynamic expert assignment: active experts are numbered in scan order, and each group processes the active
-    // expert matching its current ticket. Initial tickets are the group indices; after finishing an expert, a group
-    // draws the next unclaimed ticket, so load balances greedily without assuming uniform cost per expert
-    int ticket = group_idx;
 
     // Loop over experts
     int start = 0;
@@ -61,12 +51,19 @@ void exl3_moe_kernel(EXL3_MOE_KERNEL_ARGS)
         end += expert_count[expert_idx];
         int token_count = end - start;
 
-        // Skip if no tokens or too many tokens for fused kernel (batch is handled by reconstruct path outside kernel)
+        // Skip if no tokens assigned to this expert
         if (token_count == 0) continue;
-        if (token_count > max_tokens_per_expert) continue;
 
-        // Skip if expert is claimed by a different group
-        if (expert_idx_assign++ != ticket) continue;
+        // Skip if expert is assigned to different group
+        if (expert_idx_assign++ % concurrency != group_idx) continue;
+
+        // When tile_overflow is 0 (the eager-fast default), skip experts whose
+        // token count exceeds max_tokens_per_expert. The caller's eager Python
+        // path handles those overflow experts with a large-M-tuned BC/DQ GEMM,
+        // which is faster than the fused kernel's in-tile trellis GEMM at large
+        // M. When tile_overflow is 1 (capture-safe mode), the tile loop below
+        // handles ALL experts in-kernel so no host readback / Python loop runs.
+        if (!tile_overflow && token_count > max_tokens_per_expert) continue;
 
         // EXL3 weights for g, u, d
         const uint16_t* exp_gate_trellis = gate_trellis[expert_idx];
@@ -79,46 +76,60 @@ void exl3_moe_kernel(EXL3_MOE_KERNEL_ARGS)
         const half* exp_down_suh = down_suh[expert_idx];
         const half* exp_down_svh = down_svh[expert_idx];
 
-        // Gather + input hadamard for g, u. Non-gated mode skips the g staging (and the g GEMM
-        // below); the activation synthesizes the gate lane from u
         const bool gated = act_function != MOE_ACT_RELU2_NOGATE;
-        auto had_gather_gu_in = [&]()
+
+        // Tile over this expert's tokens in max_tokens_per_expert-row chunks. Each
+        // tile reuses the per-group buffer and writes a disjoint set of tokens via
+        // atomicAdd scatter, so there is no cross-tile write conflict. When
+        // tile_overflow=0 only one iteration runs (token_count <=
+        // max_tokens_per_expert guaranteed by the skip above); when tile_overflow=1
+        // all tiles run so the kernel handles arbitrary expert sizes in one
+        // capturable launch (F7_moe_kernel unblock).
+        for (int tile_off = 0; tile_off < token_count; tile_off += max_tokens_per_expert)
         {
-            const int warps_per_token = hidden_dim / 128;
-            const int total_warps = token_count * warps_per_token;
-            const int64_t* top_x = token_sorted + start;
-            for (int warp_idx = warp_idx0; warp_idx < total_warps; warp_idx += warps_per_group)
+            int tile_count = MIN(token_count - tile_off, max_tokens_per_expert);
+            int tile_start = start + tile_off;
+            // Gather + input hadamard for g, u
+            auto had_gather_gu_in = [&]()
             {
-                int token_idx = top_x[warp_idx / warps_per_token];
-                int token_off = warp_idx % warps_per_token;
-                const half* in_ptr = hidden_state + token_idx * hidden_dim + token_off * 128;
-                if (gated)
+                const int warps_per_token = hidden_dim / 128;
+                const int total_warps = tile_count * warps_per_token;
+                const int64_t* top_x = token_sorted + tile_start;
+                for (int warp_idx = warp_idx0; warp_idx < total_warps; warp_idx += warps_per_group)
+                {
+                    int route_or_token_idx = top_x[warp_idx / warps_per_token];
+                    int token_idx = output_per_route
+                        ? route_or_token_idx / num_experts_per_tok
+                        : route_or_token_idx;
+                    int token_off = warp_idx % warps_per_token;
+                    const half* in_ptr = hidden_state + token_idx * hidden_dim + token_off * 128;
+                    if (gated)
+                        had_hf_r_128_inner<true, false>
+                        (
+                            in_ptr,
+                            temp_state_g + 128 * warp_idx,
+                            exp_gate_suh + 128 * token_off,
+                            0.088388347648f
+                        );
                     had_hf_r_128_inner<true, false>
                     (
                         in_ptr,
-                        temp_state_g + 128 * warp_idx,
-                        exp_gate_suh + 128 * token_off,
+                        temp_state_u + 128 * warp_idx,
+                        exp_up_suh + 128 * token_off,
                         0.088388347648f
                     );
-                had_hf_r_128_inner<true, false>
-                (
-                    in_ptr,
-                    temp_state_u + 128 * warp_idx,
-                    exp_up_suh + 128 * token_off,
-                    0.088388347648f
-                );
-            }
-            group_barrier(group_idx, group_size, barrier_counters_sense);
-        };
+                }
+                group_barrier(group_idx, MOE_SMS_PER_EXPERT, barrier_counters_sense);
+            };
 
-        had_gather_gu_in();
+            had_gather_gu_in();
 
-        // g, u GEMM
-        auto gemm_up = [&](const half* in_addr, half* out_addr, const uint16_t* trellis, const int K)
-        {
-            int size_m = token_count;
-            while (size_m > 0)
+            // g, u GEMM
+            auto gemm_up = [&](const half* in_addr, half* out_addr, const uint16_t* trellis, const int K)
             {
+                int size_m = tile_count;
+                while (size_m > 0)
+                {
                 #define ARGS            \
                     in_addr,            \
                     trellis,            \
@@ -159,13 +170,13 @@ void exl3_moe_kernel(EXL3_MOE_KERNEL_ARGS)
         if (gated)
             gemm_up(temp_state_g, temp_intermediate_g, exp_gate_trellis, K_gate);
         gemm_up(temp_state_u, temp_intermediate_u, exp_up_trellis, K_up);
-        group_barrier(group_idx, group_size, barrier_counters_sense);
+        group_barrier(group_idx, MOE_SMS_PER_EXPERT, barrier_counters_sense);
 
         // Output hadamard for g, u + activation+gate + input hadamard for d
         auto had_guad = [&]()
         {
             const int warps_per_token = intermediate_dim / 128;
-            const int total_warps = token_count * warps_per_token;
+            const int total_warps = tile_count * warps_per_token;
             for (int warp_idx = warp_idx0; warp_idx < total_warps; warp_idx += warps_per_group)
             {
                 int token_off = warp_idx % warps_per_token;
@@ -182,7 +193,7 @@ void exl3_moe_kernel(EXL3_MOE_KERNEL_ARGS)
                     act_function
                 );
             }
-            group_barrier(group_idx, group_size, barrier_counters_sense);
+            group_barrier(group_idx, MOE_SMS_PER_EXPERT, barrier_counters_sense);
         };
 
         had_guad();
@@ -190,7 +201,7 @@ void exl3_moe_kernel(EXL3_MOE_KERNEL_ARGS)
         // d GEMM
         auto gemm_down = [&](const half* in_addr, half* out_addr, const uint16_t* trellis, const int K)
         {
-            int size_m = token_count;
+            int size_m = tile_count;
             while (size_m > 0)
             {
                 #define ARGS            \
@@ -231,53 +242,46 @@ void exl3_moe_kernel(EXL3_MOE_KERNEL_ARGS)
         };
 
         gemm_down(temp_intermediate_g, temp_state_g, exp_down_trellis, K_down);
-        group_barrier(group_idx, group_size, barrier_counters_sense);
+        group_barrier(group_idx, MOE_SMS_PER_EXPERT, barrier_counters_sense);
 
-        // Output hadamard for d + scatter add
+        // Output hadamard for d + scatter
         auto had_d_out = [&]()
         {
             const int warps_per_token = hidden_dim / 128;
-            const int total_warps = token_count * warps_per_token;
-            const int64_t* top_x = token_sorted + start;
-            const half* weights = weight_sorted + start;
+            const int total_warps = tile_count * warps_per_token;
+            const int64_t* top_x = token_sorted + tile_start;
+            const half* weights = weight_sorted + tile_start;
             for (int warp_idx = warp_idx0; warp_idx < total_warps; warp_idx += warps_per_group)
             {
-                int token_idx = top_x[warp_idx / warps_per_token];
+                int route_or_token_idx = top_x[warp_idx / warps_per_token];
+                int token_idx = output_per_route
+                    ? route_or_token_idx / num_experts_per_tok
+                    : route_or_token_idx;
                 half weight = weights[warp_idx / warps_per_token];
                 int token_off = warp_idx % warps_per_token;
-                float* out_ptr = output_state + token_idx * hidden_dim + token_off * 128;
-                had_hf_r_128_d_inner
-                (
-                    temp_state_g + 128 * warp_idx,
-                    out_ptr,
-                    exp_down_svh + 128 * token_off,
-                    0.088388347648f * __half2float(weight)
-                );
+                int output_idx = output_per_route ? route_or_token_idx : token_idx;
+                float* out_ptr = output_state + output_idx * hidden_dim + token_off * 128;
+                if (output_per_route)
+                    had_hf_r_128_dw_inner
+                    (
+                        temp_state_g + 128 * warp_idx,
+                        out_ptr,
+                        exp_down_svh + 128 * token_off,
+                        0.088388347648f * __half2float(weight)
+                    );
+                else
+                    had_hf_r_128_d_inner
+                    (
+                        temp_state_g + 128 * warp_idx,
+                        out_ptr,
+                        exp_down_svh + 128 * token_off,
+                        0.088388347648f * __half2float(weight)
+                    );
             }
+            group_barrier(group_idx, MOE_SMS_PER_EXPERT, barrier_counters_sense);
         };
 
         had_d_out();
-
-        // Draw the next ticket and publish it to the group through the end-of-expert barrier, which also protects
-        // the temp buffers for reuse. Grabbed tickets continue from num_groups since 0..num_groups-1 are implicit
-        if (block_idx == 0 && threadIdx.x == 0)
-            sched[2 + group_idx] = num_groups + atomicAdd(&sched[0], 1);
-        group_barrier(group_idx, group_size, barrier_counters_sense);
-        ticket = sched[2 + group_idx];
-    }
-
-    // Retire group; last group out resets the scheduler for the next launch. The acq_rel increment orders each
-    // group's earlier ticket grabs before the last group's reset (plain atomics are relaxed, so without this a
-    // straggler's in-flight grab could land after the reset and leak into the next launch)
-    if (block_idx == 0 && threadIdx.x == 0)
-    {
-        cuda::atomic_ref<int, cuda::thread_scope_device> next_ticket(sched[0]);
-        cuda::atomic_ref<int, cuda::thread_scope_device> retired_groups(sched[1]);
-        int retired = retired_groups.fetch_add(1, cuda::memory_order_acq_rel);
-        if (retired == num_groups - 1)
-        {
-            next_ticket.store(0, cuda::memory_order_relaxed);
-            retired_groups.store(0, cuda::memory_order_relaxed);
-        }
+        }  // end tile loop
     }
 }

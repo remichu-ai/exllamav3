@@ -4,9 +4,9 @@ py::class_<BC_GatedMLP, std::shared_ptr<BC_GatedMLP>>(m, "BC_GatedMLP").def
         at::Tensor,
         at::Tensor,
         at::Tensor,
-        c10::optional<at::Tensor>,
-        c10::optional<at::Tensor>,
-        c10::optional<at::Tensor>,
+        at::Tensor,
+        at::Tensor,
+        at::Tensor,
         int,
         bool,
         bool,
@@ -14,9 +14,9 @@ py::class_<BC_GatedMLP, std::shared_ptr<BC_GatedMLP>>(m, "BC_GatedMLP").def
         bool,
         bool,
         std::shared_ptr<BC_LinearEXL3>,
+        float,
         std::shared_ptr<BC_LinearEXL3>,
-        std::shared_ptr<BC_LinearEXL3>,
-        float
+        std::shared_ptr<BC_LinearEXL3>
     >(),
     py::arg("guh"),
     py::arg("gu"),
@@ -30,12 +30,13 @@ py::class_<BC_GatedMLP, std::shared_ptr<BC_GatedMLP>>(m, "BC_GatedMLP").def
     py::arg("act_silu"),
     py::arg("act_gelu"),
     py::arg("act_relu2"),
-    py::arg("gate"),
-    py::arg("up"),
     py::arg("down"),
-    py::arg("act_limit")
+    py::arg("act_limit"),
+    py::arg("gate"),
+    py::arg("up")
 )
-.def("run_bsz1", &BC_GatedMLP::run_bsz1);
+.def("run_bsz1", &BC_GatedMLP::run_bsz1)
+.def("run_bsz1_capture", &BC_GatedMLP::run_bsz1_capture);
 
 py::class_<BC_MLP, std::shared_ptr<BC_MLP>>(m, "BC_MLP").def
 (

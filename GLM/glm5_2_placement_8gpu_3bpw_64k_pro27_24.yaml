@@ -1,0 +1,16 @@
+# GLM-5.2 EXL3 3.0bpw MUL1 64k placement — asymmetric rebalance 2026-07-13.
+#
+# Pro-a takes one extra layer from rtx3090_d (decode busy ~0.35 vs ~0.63
+# ms/layer -> ~0.29 ms/token saved). Pro-b stays at 24: its 25th layer OOMs
+# during prefill b12x-extend even at chunk 1536 (GPU1 down to 24 MiB free).
+# Requires GLM_64K_RESERVE=0.5,... for the Pros.
+# Rollback: GLM/glm5_2_placement_8gpu_3bpw_64k.yaml.
+segments:
+  - {kind: ls, name: rtx6000_a, devices: [0], layers: [0, 27], include_epilog: true}
+  - {kind: ls, name: rtx6000_b, devices: [1], layers: [27, 51]}
+  - {kind: ls, name: rtx5090,   devices: [2], layers: [51, 57]}
+  - {kind: ls, name: rtx4090,   devices: [3], layers: [57, 62]}
+  - {kind: ls, name: rtx3090_a, devices: [4], layers: [62, 66]}
+  - {kind: ls, name: rtx3090_b, devices: [5], layers: [66, 70]}
+  - {kind: ls, name: rtx3090_c, devices: [6], layers: [70, 74]}
+  - {kind: ls, name: rtx3090_d, devices: [7], layers: [74, 78]}

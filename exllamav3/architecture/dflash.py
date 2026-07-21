@@ -5,11 +5,16 @@ import torch
 from ..cache import Cache
 from ..model.config import Config, no_default
 from ..model.model import Model
-from ..util.rope import RopeStyle
-from ..modules import RMSNorm, TransformerBlock, Attention, GatedMLP
-from ..modules.arch_specific.dflash import DFlashInputLayer
+from ..util.rope import RopeStyle, RoPE
+from ..modules import RMSNorm, Embedding, TransformerBlock, Attention, GatedMLP, Linear
+from ..modules.arch_specific.dflash import (
+    DFlashInputLayer,
+    DFlashAttention,
+    dflash_target_uses_tp_dispatch,
+)
 from ..modules.attn import prepare_for_attn
 from ..modules.module import no_p2p_copy
+from ..ext import exllamav3_ext as ext
 import weakref
 
 from ..util.tensor import get_for_device
@@ -55,7 +60,11 @@ class DFlashConfig(Config):
         # DFlash
         self.mask_token_id = self.read_cfg(int, "dflash_config->mask_token_id", no_default)
         self.target_layer_ids = self.read_cfg(list, "dflash_config->target_layer_ids", no_default)
-        self.target_layer_ids = [i + 1 for i in self.target_layer_ids]
+        # HF hidden_states includes the embedding at index 0, so the reference
+        # implementation reads hidden_states[layer_id + 1]. vLLM likewise
+        # adds one because it captures the input to the following block.
+        # TransformerBlock export_state_layers instead captures the output of
+        # the named block, so checkpoint layer IDs are already the right IDs.
         self.block_size = self.read_cfg(int, "block_size", no_default)
 
         # RoPE
@@ -94,7 +103,7 @@ class DFlashModel(Model):
         for idx in range(config.num_hidden_layers):
             is_swa = config.layer_types[idx] == "sliding_attention"
 
-            attn = Attention(
+            attn = DFlashAttention(
                 config = config,
                 key = f"layers.{idx}.self_attn",
                 layer_idx = idx,
@@ -230,6 +239,8 @@ class DFlashModel(Model):
             cache_seqlens = get_for_device(params, "cache_seqlens", layer.device)
             target_hidden = get_for_device(params, "target_hidden_cc", layer.device)
 
+            cache_k, cache_v = cache.get_layer(layer.layer_idx, cache_seqlens, block_table, -1, 0)
+
             # k/v project
             k = layer.k_proj.forward(target_hidden, params)
             v = layer.v_proj.forward(target_hidden, params)
@@ -251,9 +262,15 @@ class DFlashModel(Model):
                 False,
             )
 
-            # Write k, v rows to the paged cache; quantized caches quantize them in place rather
-            # than dequantizing/requantizing full layers
-            cache.update_layer_direct(layer.layer_idx, cache_seqlens, block_table, k, v, target_seqlen, 0)
+            # Write k, v to paged cache
+            ext.paged_kv_cache_update(
+                k, v,
+                cache_k, cache_v,
+                block_table,
+                cache_seqlens,
+            )
+
+            cache.update_layer(layer.layer_idx, cache_seqlens, block_table, cache_k, cache_v, target_seqlen, 0)
 
 
     def sample_from_state(
@@ -261,15 +278,16 @@ class DFlashModel(Model):
         state: torch.Tensor,
         params: dict
     ) -> torch.Tensor:
-        if not self.attached_model().loaded_tp:
-            ll = self.attached_model().logit_layer_idx
-            lm = self.attached_model().modules[ll]
+        target = self.attached_model()
+        if not dflash_target_uses_tp_dispatch(target):
+            ll = target.logit_layer_idx
+            lm = target.modules[ll]
             logits = lm.prepare_for_device(state, params)
             logits = lm.forward(logits, params)
             return torch.argmax(logits, dim = -1)
         else:
-            state = self.attached_model().tp_producer.send(state)
-            argmax = self.attached_model().tp_dispatch_lm_head_argmax((state, {}))
+            state = target.tp_producer.send(state)
+            argmax = target.tp_dispatch_lm_head_argmax((state, {}))
             return argmax
 
 
@@ -283,9 +301,6 @@ class DFlashModel(Model):
 
     @override
     def prepare_inputs(self, input_ids: torch.Tensor, params: dict) -> torch.Tensor:
-        # The draft block attends to itself bidirectionally; causality on the sliding-window
-        # layers is expressed through their window (left sw, right 0) instead
-        params["causal"] = False
         input_ids = prepare_for_attn(input_ids, params)
         return input_ids
 

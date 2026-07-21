@@ -1,0 +1,19 @@
+# GLM-5.2 5-GPU placement probe for 16k prefill chunk-size testing.
+#
+# Purpose: free scratch headroom on cuda:2 / RTX 5090 so larger prefill chunks
+# can be tested without moving more work onto the 4090/3090 tail.
+# Baseline YAML has cuda:1 [27,60] and cuda:2 [60,70]. This probe shifts two
+# layers from cuda:2 to cuda:1:
+#   cuda:1 [27,62], cuda:2 [62,70]
+#
+# Current hardware launch:
+#   CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0,5,6,2,1
+#   cuda:0 RTX PRO 6000, cuda:1 RTX PRO 6000, cuda:2 RTX 5090,
+#   cuda:3 RTX 4090, cuda:4 RTX 3090
+#
+# This is not a reference placement. Use only for relative scratch/chunk probes.
+segments:
+  - {kind: ls, name: rtx6000_a, devices: [0], layers: [0, 27]}
+  - {kind: ls, name: rtx6000_b_more, devices: [1], layers: [27, 62]}
+  - {kind: ls, name: rtx5090_less, devices: [2], layers: [62, 70]}
+  - {kind: ls, name: rtx4090, devices: [3], layers: [70, 78], include_epilog: true}
